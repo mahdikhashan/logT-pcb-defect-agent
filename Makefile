@@ -1,57 +1,79 @@
 PY ?= python3
 GPU_HOST ?= user@a10-host
 GPU_DIR ?= ~/pcb_vlm
-MAC_GGUF ?= runs/gguf
+HF_DATASET ?= mahdikhashan/pcb-defect-logt-zoom
+RUN_GGUF ?= runs/gguf
 
-.PHONY: help setup test data-dryrun data sync-gpu train-gpu fetch-gguf serve-mac infer check clean
+.PHONY: help setup test build-data-dryrun build-data push-data pull-data \
+        sync-gpu train-gpu eval-gpu fetch-gguf serve infer app check clean
 
 help:
-	@echo "make setup         create .venv with Pillow for the Mac scripts"
-	@echo "make test          offline unit tests for zoom geometry and parsing"
-	@echo "make data-dryrun   print the question mix, no downloads or API calls"
-	@echo "make data          build zoom traces with Grok (needs XAI_API_KEY)"
-	@echo "make sync-gpu      copy code and data to the A10 host (GPU_HOST=user@host)"
-	@echo "make train-gpu     run training on the A10 host"
-	@echo "make fetch-gguf    copy runs/gguf back from the A10 host"
-	@echo "make serve-mac     start llama-server on the Mac (port 8080)"
-	@echo "make infer IMG=... Q='...'   run the zoom loop on the Mac"
-	@echo "make check         byte-compile the Python scripts"
+	@echo "Data (Mac)"
+	@echo "  make build-data-dryrun   question mix only, no API calls"
+	@echo "  make build-data          build traces with Grok (needs XAI_API_KEY)"
+	@echo "  make push-data           upload data/ to the Hugging Face dataset $(HF_DATASET)"
+	@echo "  make pull-data           download the dataset into ./data"
+	@echo "Train and evaluate (A10)"
+	@echo "  make sync-gpu            copy code to the A10 host (GPU_HOST=user@host)"
+	@echo "  make train-gpu           train.py: baseline, SFT, RL, export"
+	@echo "  make eval-gpu            evaluate.py on the trained adapter"
+	@echo "  make fetch-gguf          copy runs/gguf back to the Mac"
+	@echo "Inference (Mac)"
+	@echo "  make serve               llama-server with the exported model"
+	@echo "  make infer IMG=... Q=... inference.py: one question, every turn in the terminal"
+	@echo "  make app                 Gradio demo at http://127.0.0.1:7860"
+	@echo "Other"
+	@echo "  make setup test check clean"
 
 setup:
 	$(PY) -m venv .venv
-	.venv/bin/pip install -q pillow
+	.venv/bin/pip install -q pillow gradio huggingface_hub
 
 test:
 	$(PY) -m unittest discover -s tests -v
 
-data-dryrun:
-	$(PY) 01_make_data.py --dry-run
+build-data-dryrun:
+	$(PY) build_data.py --dry-run
 
-data:
+build-data:
 	@test -n "$$XAI_API_KEY" || (echo "Set XAI_API_KEY first" && exit 1)
-	$(PY) 01_make_data.py
+	$(PY) build_data.py
+
+push-data:
+	hf repos create $(HF_DATASET) --repo-type dataset --private --exist-ok
+	hf upload $(HF_DATASET) data data --repo-type dataset \
+	  --commit-message "Zoom traces and validation set"
+
+pull-data:
+	hf download $(HF_DATASET) --repo-type dataset --local-dir .
 
 sync-gpu:
 	ssh $(GPU_HOST) "mkdir -p $(GPU_DIR)"
-	rsync -av --exclude '.venv' --exclude 'runs' ./ $(GPU_HOST):$(GPU_DIR)/
+	rsync -av --exclude '.venv' --exclude 'runs' --exclude 'data' ./ $(GPU_HOST):$(GPU_DIR)/
 
 train-gpu:
-	ssh $(GPU_HOST) "cd $(GPU_DIR) && python3 02_train_a10.py"
+	ssh $(GPU_HOST) "cd $(GPU_DIR) && make pull-data && python3 train.py"
+
+eval-gpu:
+	ssh $(GPU_HOST) "cd $(GPU_DIR) && python3 evaluate.py --adapter runs/lora_rl --name final --out runs/eval_final.json"
 
 fetch-gguf:
 	mkdir -p runs
 	rsync -av $(GPU_HOST):$(GPU_DIR)/runs/gguf ./runs/
 
-serve-mac:
-	llama-server -m $$(find $(MAC_GGUF) -name '*.gguf' ! -name 'mmproj*' | head -1) \
-	  --mmproj $$(find $(MAC_GGUF) -name 'mmproj*.gguf' | head -1) --port 8080 -ngl 99
+serve:
+	llama-server -m $$(find $(RUN_GGUF) -name '*.gguf' ! -name 'mmproj*' | head -1) \
+	  --mmproj $$(find $(RUN_GGUF) -name 'mmproj*.gguf' | head -1) --port 8080 -ngl 99
 
 infer:
 	@test -n "$(IMG)" -a -n "$(Q)" || (echo 'usage: make infer IMG=path.jpg Q="question"' && exit 1)
-	$(PY) 03_zoom_infer.py "$(IMG)" "$(Q)"
+	$(PY) inference.py "$(IMG)" "$(Q)"
+
+app:
+	$(PY) app.py
 
 check:
-	$(PY) -m py_compile config.py common.py 01_make_data.py 02_train_a10.py 03_zoom_infer.py
+	$(PY) -m py_compile config.py common.py prompts.py build_data.py train.py evaluate.py inference.py app.py
 	@echo "syntax ok"
 
 clean:

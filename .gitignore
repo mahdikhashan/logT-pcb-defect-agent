@@ -1,5 +1,7 @@
 data/
 runs/
+hf_tiny/
+samples/
 .venv/
 __pycache__/
 *.pyc

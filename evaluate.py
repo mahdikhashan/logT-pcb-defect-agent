@@ -1,0 +1,122 @@
+"""Evaluation, run on the A10 (or any CUDA machine).
+
+Runs the zoom loop from the paper on the validation set and reports accuracy per tier, the zoom
+hit rate (IoG >= 0.8 on a relevant box) and the mean number of zooms.
+
+  python evaluate.py                       # base model
+  python evaluate.py --adapter runs/lora_rl  # a trained LoRA adapter
+
+`episode()` is also used by train.py for the RL rollouts, so both share one zoom loop.
+"""
+import argparse
+import json
+import os
+
+from unsloth import FastVisionModel  # import first so Unsloth patches transformers
+
+from PIL import Image
+
+import common as K
+import config as C
+
+
+def load_jsonl(path):
+    return [json.loads(line) for line in open(path)]
+
+
+def load_full(rel_path):
+    return Image.open(os.path.join(C.ROOT, rel_path)).convert("RGB")
+
+
+def model_img(im):
+    return K.thumb(im, C.MODEL_SIDE)
+
+
+def load_model(adapter=None):
+    """Base Qwen3.5-0.8B, optionally with a trained LoRA adapter."""
+    model, tok = FastVisionModel.from_pretrained(
+        "unsloth/Qwen3.5-0.8B",
+        load_in_4bit=False,
+        use_gradient_checkpointing="unsloth",
+        max_seq_length=C.MAX_SEQ,
+    )
+    if adapter:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, adapter)
+    return model, tok
+
+
+def episode(model, tok, rec, sample=False):
+    """One multi-turn zoom episode.
+
+    Returns (turns, final reply, zoom boxes in full-image coords). Each turn keeps the prompt text,
+    the images it saw and the generated token ids, so RL can recompute log-probabilities.
+    """
+    full = load_full(rec["images"][0])
+    regions = {0: (0.0, 0.0, 1.0, 1.0)}
+    images = [model_img(full)]
+    msgs = [{"role": "user", "content": [
+        {"type": "image"}, {"type": "text", "text": rec["question_text"]}]}]
+    turns, zooms_abs, reply = [], [], ""
+    for _ in range(C.MAX_ZOOMS + 1):
+        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True)
+        inputs = tok(text=prompt, images=list(images), return_tensors="pt").to("cuda")
+        gen_kwargs = dict(max_new_tokens=C.RL_MAX_NEW, use_cache=True)
+        if sample:
+            gen_kwargs.update(do_sample=True, temperature=C.RL_TEMP)
+        else:
+            gen_kwargs.update(do_sample=False)
+        out = model.generate(**inputs, **gen_kwargs)
+        gen = out[0][inputs["input_ids"].shape[1]:]
+        reply = tok.decode(gen, skip_special_tokens=True)
+        turns.append({"prompt": prompt, "images": list(images), "gen": gen.detach().cpu()})
+        zooms = K.parse_zoom(reply)
+        if zooms and len(zooms_abs) < C.MAX_ZOOMS:
+            iid, box = zooms[0]
+            if iid not in regions or not K.valid_box(box):
+                break
+            abs_box = K.to_absolute(regions, iid, box)
+            regions[len(images)] = tuple(abs_box)
+            images.append(model_img(K.crop_pil(full, abs_box)))
+            zooms_abs.append(abs_box)
+            msgs.append({"role": "assistant", "content": [{"type": "text", "text": reply}]})
+            msgs.append({"role": "user", "content": [
+                {"type": "image"}, {"type": "text", "text": "Zoomed view."}]})
+            continue
+        break
+    return turns, reply, zooms_abs
+
+
+def evaluate(name, model, tok, val):
+    FastVisionModel.for_inference(model)
+    right, hits, counts = {}, {}, []
+    for rec in val:
+        _, reply, zooms_abs = episode(model, tok, rec, sample=False)
+        t = rec["tier"]
+        right.setdefault(t, []).append(K.parse_answer(reply) == rec["answer"])
+        hits.setdefault(t, []).append(K.hit(zooms_abs, rec["relevant"]) if rec["relevant"] else False)
+        counts.append(len(zooms_abs))
+    summary = {t: round(sum(v) / len(v), 3) for t, v in right.items()}
+    summary["all"] = round(sum(sum(v) for v in right.values()) / len(val), 3)
+    summary["zoom_hit"] = round(sum(sum(v) for v in hits.values()) / len(val), 3)
+    summary["mean_zooms"] = round(sum(counts) / len(counts), 2)
+    print(name, summary, flush=True)
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--adapter", default=None, help="LoRA folder to load (e.g. runs/lora_rl)")
+    ap.add_argument("--name", default="eval")
+    ap.add_argument("--out", default=None, help="write the summary JSON here")
+    args = ap.parse_args()
+    val = load_jsonl(C.VAL_FILE)
+    model, tok = load_model(args.adapter)
+    summary = evaluate(args.name, model, tok, val)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(summary, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()
