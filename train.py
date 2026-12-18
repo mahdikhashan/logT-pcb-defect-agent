@@ -86,6 +86,9 @@ def sft(model, tok, train):
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
             num_train_epochs=1,
+            # T4 (Colab) has no bf16; A10 and newer GPUs use bf16.
+            fp16=not torch.cuda.is_bf16_supported(),
+            bf16=torch.cuda.is_bf16_supported(),
             learning_rate=2e-4,
             warmup_steps=5,
             logging_steps=5,
@@ -191,7 +194,9 @@ def main():
 
     model.save_pretrained(os.path.join(C.RUN_DIR, "lora_rl"))
     tok.save_pretrained(os.path.join(C.RUN_DIR, "lora_rl"))
-    model.save_pretrained_gguf(os.path.join(C.RUN_DIR, "gguf"), tok, quantization_method="q4_k_m")
+    # GGUF export is slow on Colab and needs llama.cpp; turn it on with EXPORT_GGUF=1.
+    if os.environ.get("EXPORT_GGUF") == "1":
+        model.save_pretrained_gguf(os.path.join(C.RUN_DIR, "gguf"), tok, quantization_method="q4_k_m")
     with open(os.path.join(C.RUN_DIR, "results.json"), "w") as f:
         json.dump(results, f, indent=2)
     print("done:", json.dumps({k: v for k, v in results.items() if k != "rl_log"}, indent=2), flush=True)
