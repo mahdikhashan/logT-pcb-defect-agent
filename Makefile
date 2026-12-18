@@ -1,22 +1,28 @@
 PY ?= python3
 GPU_HOST ?= user@a10-host
 GPU_DIR ?= ~/pcb_vlm
+MAC_GGUF ?= runs/gguf
 
-.PHONY: help setup data-dryrun data sync-gpu train-gpu fetch-gguf infer check clean
+.PHONY: help setup test data-dryrun data sync-gpu train-gpu fetch-gguf serve-mac infer check clean
 
 help:
-	@echo "make setup        create .venv for the Mac scripts"
-	@echo "make data-dryrun  print the question mix, no downloads or API calls"
-	@echo "make data         build SFT, RL and val data with Grok (needs XAI_API_KEY)"
-	@echo "make sync-gpu     copy config, scripts and data to the A10 host"
-	@echo "make train-gpu    run training on the A10 host (run on that host, or ssh into it)"
-	@echo "make fetch-gguf   copy runs/gguf back from the A10 host"
-	@echo "make infer IMG=... Q='...'   ask the exported model one question on the Mac"
-	@echo "make check        byte-compile the Python scripts"
+	@echo "make setup         create .venv with Pillow for the Mac scripts"
+	@echo "make test          offline unit tests for zoom geometry and parsing"
+	@echo "make data-dryrun   print the question mix, no downloads or API calls"
+	@echo "make data          build zoom traces with Grok (needs XAI_API_KEY)"
+	@echo "make sync-gpu      copy code and data to the A10 host (GPU_HOST=user@host)"
+	@echo "make train-gpu     run training on the A10 host"
+	@echo "make fetch-gguf    copy runs/gguf back from the A10 host"
+	@echo "make serve-mac     start llama-server on the Mac (port 8080)"
+	@echo "make infer IMG=... Q='...'   run the zoom loop on the Mac"
+	@echo "make check         byte-compile the Python scripts"
 
 setup:
 	$(PY) -m venv .venv
 	.venv/bin/pip install -q pillow
+
+test:
+	$(PY) -m unittest discover -s tests -v
 
 data-dryrun:
 	$(PY) 01_make_data.py --dry-run
@@ -36,13 +42,17 @@ fetch-gguf:
 	mkdir -p runs
 	rsync -av $(GPU_HOST):$(GPU_DIR)/runs/gguf ./runs/
 
+serve-mac:
+	llama-server -m $$(find $(MAC_GGUF) -name '*.gguf' ! -name 'mmproj*' | head -1) \
+	  --mmproj $$(find $(MAC_GGUF) -name 'mmproj*.gguf' | head -1) --port 8080 -ngl 99
+
 infer:
 	@test -n "$(IMG)" -a -n "$(Q)" || (echo 'usage: make infer IMG=path.jpg Q="question"' && exit 1)
-	./03_mac_infer.sh "$(IMG)" "$(Q)"
+	$(PY) 03_zoom_infer.py "$(IMG)" "$(Q)"
 
 check:
-	$(PY) -m py_compile config.py 01_make_data.py 02_train_a10.py
+	$(PY) -m py_compile config.py common.py 01_make_data.py 02_train_a10.py 03_zoom_infer.py
 	@echo "syntax ok"
 
 clean:
-	rm -rf __pycache__ .venv
+	rm -rf __pycache__ tests/__pycache__ .venv

@@ -1,7 +1,14 @@
-"""Stage 2, run on the A10: baseline eval -> SFT (1 epoch) -> eval -> GRPO (25 steps) -> eval -> GGUF.
+"""Stage 2, run on the A10: the zoom method on Qwen3.5-4B.
 
-Follows Unsloth's Qwen3.5 (4B) vision notebooks: FastVisionModel, UnslothVisionDataCollator,
-SFTTrainer, GRPOTrainer. Run from the folder that holds config.py and data/.
+  1. Baseline: zoom-loop evaluation of the untuned model on the validation set.
+  2. SFT, 1 epoch over the 300 traces. Each trace is a multi-image conversation: the full board,
+     then each zoom crop goes back to the model as a user turn, as in the paper.
+  3. Evaluation after SFT.
+  4. GRPO, 25 steps, single-turn. Reward: format 0.5, correct answer 2.0, zoom hit 1.0 (a zoom
+     with IoG >= 0.8 on a relevant box). Deviation: RL rollouts do not get crop feedback.
+  5. Evaluation after RL, then GGUF export (Q4_K_M + mmproj) for the Mac.
+
+Unsloth calls follow the Qwen3.5 (4B) vision notebooks. Run from the folder with config.py, data/.
 """
 import json
 import os
@@ -9,39 +16,40 @@ import re
 
 from unsloth import FastVisionModel  # import first so Unsloth patches transformers and trl
 
-import torch  # noqa: F401  (needed by Unsloth at runtime)
+import torch  # noqa: F401
 from datasets import Dataset
 from PIL import Image
 from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 from unsloth.trainer import UnslothVisionDataCollator
 
+import common as K
 import config as C
 
-OUT = os.path.join(C.ROOT, "runs")
-os.makedirs(OUT, exist_ok=True)
-ANSWER_RE = re.compile(r"Answer:\s*\(?([A-F])\b")
+os.makedirs(C.RUN_DIR, exist_ok=True)
 
 
 def load_jsonl(path):
     return [json.loads(line) for line in open(path)]
 
 
-def pil(rel_path):
-    im = Image.open(os.path.join(C.ROOT, rel_path)).convert("RGB")
-    im.thumbnail((C.MAX_SIDE, C.MAX_SIDE))
-    return im
+def load_full(rel_path):
+    return Image.open(os.path.join(C.ROOT, rel_path)).convert("RGB")
+
+
+def model_img(im):
+    return K.thumb(im, C.MODEL_SIDE)
 
 
 def build_model():
     model, tok = FastVisionModel.from_pretrained(
         "unsloth/Qwen3.5-4B",
-        load_in_4bit=False,                      # 16-bit LoRA, as in the notebook
+        load_in_4bit=False,
         use_gradient_checkpointing="unsloth",
         max_seq_length=C.MAX_SEQ,
     )
     model = FastVisionModel.get_peft_model(
         model,
-        finetune_vision_layers=False,            # images are input only, so keep the encoder frozen
+        finetune_vision_layers=False,
         finetune_language_layers=True,
         finetune_attention_modules=True,
         finetune_mlp_modules=True,
@@ -54,43 +62,79 @@ def build_model():
     return model, tok
 
 
-def predict(model, tok, rec):
-    """Greedy answer for one validation record. Returns (letter or None, raw reply)."""
-    img = pil(rec["image"])
-    messages = [{"role": "user", "content": [
+# ---- Multi-image conversation for SFT -----------------------------------------
+
+def sft_messages(rec):
+    imgs = [model_img(load_full(p)) for p in rec["images"]]
+    msgs = [{"role": "user", "content": [
+        {"type": "image", "image": imgs[0]},
+        {"type": "text", "text": rec["question_text"]}]}]
+    next_crop = 1
+    for turn in rec["turns"]:
+        msgs.append({"role": "assistant", "content": [{"type": "text", "text": K.render_turn(turn)}]})
+        if turn.get("zoom") is not None:
+            msgs.append({"role": "user", "content": [
+                {"type": "image", "image": imgs[next_crop]},
+                {"type": "text", "text": "Zoomed view."}]})
+            next_crop += 1
+    return msgs
+
+
+# ---- Zoom loop: generation with crops fed back -------------------------------
+
+def run_episode(model, tok, rec):
+    """Greedy zoom loop. Returns (answer letter or None, list of zoom boxes in full-image coords)."""
+    full = load_full(rec["images"][0])
+    regions = {0: (0.0, 0.0, 1.0, 1.0)}
+    images = [model_img(full)]
+    msgs = [{"role": "user", "content": [
         {"type": "image"}, {"type": "text", "text": rec["question_text"]}]}]
-    prompt = tok.apply_chat_template(messages, add_generation_prompt=True)
-    inputs = tok(img, prompt, add_special_tokens=False, return_tensors="pt").to("cuda")
-    out = model.generate(**inputs, max_new_tokens=400, do_sample=False, use_cache=True)
-    reply = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-    found = ANSWER_RE.findall(reply)
-    return (found[-1] if found else None), reply
+    zooms_abs = []
+    for _ in range(C.MAX_ZOOMS + 1):
+        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True)
+        inputs = tok(text=prompt, images=images, return_tensors="pt").to("cuda")
+        out = model.generate(**inputs, max_new_tokens=400, do_sample=False, use_cache=True)
+        reply = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        zooms = K.parse_zoom(reply)
+        if zooms and len(zooms_abs) < C.MAX_ZOOMS:
+            iid, box = zooms[0]
+            if iid not in regions or not K.valid_box(box):
+                break
+            abs_box = K.to_absolute(regions, iid, box)
+            regions[len(images)] = tuple(abs_box)
+            images.append(model_img(K.crop_pil(full, abs_box)))
+            zooms_abs.append(abs_box)
+            msgs.append({"role": "assistant", "content": [{"type": "text", "text": reply}]})
+            msgs.append({"role": "user", "content": [
+                {"type": "image"}, {"type": "text", "text": "Zoomed view."}]})
+            continue
+        return K.parse_answer(reply), zooms_abs
+    return None, zooms_abs
 
 
 def evaluate(name, model, tok, val):
     FastVisionModel.for_inference(model)
-    per_tier = {}
+    right, hits, zoom_counts, per_tier = {}, {}, [], {}
     for rec in val:
-        letter, _ = predict(model, tok, rec)
-        hit = letter == rec["answer"]
-        per_tier.setdefault(rec["tier"], []).append(hit)
+        answer, zooms_abs = run_episode(model, tok, rec)
+        t = rec["tier"]
+        per_tier.setdefault(t, []).append(answer == rec["answer"])
+        rel_abs = [b for b in rec["relevant"]]
+        hits.setdefault(t, []).append(K.hit(zooms_abs, rel_abs) if rel_abs else False)
+        zoom_counts.append(len(zooms_abs))
     summary = {t: round(sum(v) / len(v), 3) for t, v in per_tier.items()}
     summary["all"] = round(sum(sum(v) for v in per_tier.values()) / len(val), 3)
+    summary["zoom_hit"] = round(sum(sum(v) for v in hits.values()) / len(val), 3)
+    summary["mean_zooms"] = round(sum(zoom_counts) / len(zoom_counts), 2)
     print(name, summary, flush=True)
     return summary
 
 
+# ---- SFT ----------------------------------------------------------------------
+
 def sft(model, tok, train):
     FastVisionModel.for_training(model)
-    data = []
-    for r in train:
-        data.append({"messages": [
-            {"role": "user", "content": [
-                {"type": "image", "image": pil(r["image"])},
-                {"type": "text", "text": r["question_text"]}]},
-            {"role": "assistant", "content": [
-                {"type": "text", "text": r["reasoning_target"]}]},
-        ]})
+    data = [{"messages": sft_messages(r)} for r in train]
     trainer = SFTTrainer(
         model=model,
         tokenizer=tok,
@@ -98,7 +142,7 @@ def sft(model, tok, train):
         train_dataset=data,
         args=SFTConfig(
             per_device_train_batch_size=1,
-            gradient_accumulation_steps=4,       # effective batch 4, so 300 samples = 75 steps
+            gradient_accumulation_steps=4,
             num_train_epochs=1,
             learning_rate=2e-4,
             warmup_steps=5,
@@ -107,17 +151,19 @@ def sft(model, tok, train):
             weight_decay=0.001,
             lr_scheduler_type="linear",
             seed=3407,
-            output_dir=os.path.join(OUT, "sft"),
+            output_dir=os.path.join(C.RUN_DIR, "sft"),
             save_strategy="no",
             report_to="none",
             remove_unused_columns=False,
             dataset_text_field="",
             dataset_kwargs={"skip_prepare_dataset": True},
-            max_length=2048,
+            max_length=C.MAX_SEQ,
         ),
     )
     trainer.train()
 
+
+# ---- GRPO (single-turn, zoom reward against ground truth) ---------------------
 
 def _text(completion):
     if isinstance(completion, list):
@@ -126,20 +172,24 @@ def _text(completion):
 
 
 def format_reward(completions, **kwargs):
-    rewards = []
+    out = []
     for c in completions:
         t = _text(c)
-        ok = "<reasoning>" in t and "</reasoning>" in t and ANSWER_RE.search(t) is not None
-        rewards.append(0.5 if ok else 0.0)
-    return rewards
+        ok = "<reasoning>" in t and "</reasoning>" in t and K.parse_answer(t) is not None
+        out.append(0.5 if ok else 0.0)
+    return out
 
 
 def correct_reward(completions, answer, **kwargs):
-    rewards = []
-    for c, a in zip(completions, answer):
-        found = ANSWER_RE.findall(_text(c))
-        rewards.append(2.0 if found and found[-1] == a else 0.0)
-    return rewards
+    return [2.0 if K.parse_answer(_text(c)) == a else 0.0 for c, a in zip(completions, answer)]
+
+
+def zoom_reward(completions, relevant, **kwargs):
+    out = []
+    for c, rel in zip(completions, relevant):
+        zooms = [b for iid, b in K.parse_zoom(_text(c)) if iid == 0 and K.valid_box(b)]
+        out.append(1.0 if rel and K.hit(zooms, rel) else 0.0)
+    return out
 
 
 def grpo(model, tok, train):
@@ -149,8 +199,9 @@ def grpo(model, tok, train):
         rows.append({
             "prompt": [{"role": "user", "content": [
                 {"type": "image"}, {"type": "text", "text": r["question_text"]}]}],
-            "image": pil(r["image"]),
+            "image": model_img(load_full(r["images"][0])),
             "answer": r["answer"],
+            "relevant": r["relevant"],
         })
     trainer = GRPOTrainer(
         model=model,
@@ -165,20 +216,20 @@ def grpo(model, tok, train):
             logging_steps=1,
             per_device_train_batch_size=4,
             gradient_accumulation_steps=1,
-            num_generations=4,                   # 4 rollouts per prompt; lower to 2 if out of memory
+            num_generations=4,
             max_prompt_length=1024,
             max_completion_length=512,
             max_steps=25,
             save_steps=25,
             max_grad_norm=0.1,
             report_to="none",
-            output_dir=os.path.join(OUT, "rl"),
+            output_dir=os.path.join(C.RUN_DIR, "rl"),
             importance_sampling_level="sequence",
             mask_truncated_completions=False,
             loss_type="dr_grpo",
         ),
         processing_class=tok,
-        reward_funcs=[format_reward, correct_reward],
+        reward_funcs=[format_reward, correct_reward, zoom_reward],
         train_dataset=Dataset.from_list(rows),
     )
     trainer.train()
@@ -187,11 +238,10 @@ def grpo(model, tok, train):
 def main():
     train = load_jsonl(C.SFT_FILE)
     val = load_jsonl(C.VAL_FILE)
-    print(f"train {len(train)}, val {len(val)}")
+    print(f"train {len(train)}, val {len(val)}", flush=True)
 
     model, tok = build_model()
-    results = {}
-    results["baseline"] = evaluate("baseline", model, tok, val)
+    results = {"baseline": evaluate("baseline", model, tok, val)}
 
     sft(model, tok, train)
     results["sft"] = evaluate("after sft", model, tok, val)
@@ -199,13 +249,12 @@ def main():
     grpo(model, tok, train)
     results["rl"] = evaluate("after rl", model, tok, val)
 
-    model.save_pretrained(os.path.join(OUT, "lora_rl"))
-    tok.save_pretrained(os.path.join(OUT, "lora_rl"))
-    model.save_pretrained_gguf(os.path.join(OUT, "gguf"), tok, quantization_method="q4_k_m")
-
-    with open(os.path.join(OUT, "results.json"), "w") as f:
+    model.save_pretrained(os.path.join(C.RUN_DIR, "lora_rl"))
+    tok.save_pretrained(os.path.join(C.RUN_DIR, "lora_rl"))
+    model.save_pretrained_gguf(os.path.join(C.RUN_DIR, "gguf"), tok, quantization_method="q4_k_m")
+    with open(os.path.join(C.RUN_DIR, "results.json"), "w") as f:
         json.dump(results, f, indent=2)
-    print("done. results:", json.dumps(results, indent=2))
+    print("done:", json.dumps(results, indent=2), flush=True)
 
 
 if __name__ == "__main__":

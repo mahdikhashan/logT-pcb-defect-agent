@@ -1,52 +1,56 @@
-# LogT-style PCB defect VLM
+# LogT zoom method on PCB defects (Qwen3.5-4B)
 
-Small pipeline: generate PCB defect questions with Grok, fine-tune Qwen3.5-4B
-(SFT then GRPO) with Unsloth on an A10, then run the exported model on a Mac.
+Implements the zoom method from [LogT (arXiv:2611.19200)](https://arxiv.org/abs/2611.19200) on the
+PCB defect dataset [Yeongkwon/pcb-defect-coco](https://huggingface.co/datasets/Yeongkwon/pcb-defect-coco)
+(MIT; synthetic defects). Grok generates the reasoning traces, Qwen3.5-4B is the student.
 
-Data: [Yeongkwon/pcb-defect-coco](https://huggingface.co/datasets/Yeongkwon/pcb-defect-coco)
-(MIT). Synthetic defects, so results may not transfer to real boards.
+## What the method does here
 
-## Steps
+| Paper stage | Here |
+|---|---|
+| QA synthesis, exact answers | Built from COCO boxes: easy, medium and hard templates. Each question lists its relevant boxes. |
+| Logic chains (multi-hop and exhaustive) | `grok-4.3` writes both chains |
+| Chain selection | `grok-4.5` picks one |
+| Zoom trace, turn by turn | `grok-4.6` writes each turn. A zoom crops an earlier image, and the crop goes back to the model. |
+| Quality judge | `grok-4.7` checks the finished trace against the image |
+| Keep only good traces | Right answer, at most 6 zooms, IoG ≥ 0.8 with a relevant box (medium and hard) |
+| SFT on traces | 1 epoch, multi-image conversations (board, then each crop) |
+| RL with zoom reward | GRPO, 25 steps, reward = format 0.5 + correct 2.0 + zoom hit 1.0 |
+
+**Deviation:** RL rollouts are single-turn, so the model doesn't get crop feedback during RL.
+The zoom reward is still checked against the ground-truth boxes. The paper runs multi-turn RL.
+
+**Sizes:** 300 training traces (100 per tier) and 100 validation questions (34 easy, 33 medium, 33 hard).
+
+## Run order
 
 | Step | Where | Command |
 |---|---|---|
-| 1. Check question mix | Mac | `make data-dryrun` |
-| 2. Build data with Grok | Mac | `export XAI_API_KEY=...` then `make data` |
-| 3. Copy to A10 | Mac | `make sync-gpu GPU_HOST=user@host` |
-| 4. Train | A10 | `python3 02_train_a10.py` (or `make train-gpu`) |
-| 5. Copy model back | Mac | `make fetch-gguf GPU_HOST=user@host` |
-| 6. Ask a question | Mac | `make infer IMG=data/images/val/x.jpg Q="..."` |
+| 0. Offline checks | Mac | `make check test data-dryrun` |
+| 1. Build traces | Mac | `export XAI_API_KEY=...` then `make data` |
+| 2. Copy to the GPU | Mac | `make sync-gpu GPU_HOST=user@host` |
+| 3. Train | A10 | `make train-gpu GPU_HOST=user@host` |
+| 4. Copy the model back | Mac | `make fetch-gguf GPU_HOST=user@host` |
+| 5. Run it | Mac | `make serve-mac` in one terminal, then `make infer IMG=... Q="..."` |
 
-## Data
+Training writes `runs/results.json` with accuracy per tier, the zoom hit rate and the mean number
+of zooms, for three models: untuned, after SFT, and after RL.
 
-- **Questions** are built from the COCO boxes, so the answers are exact. Three tiers:
-  - `easy`: name the defect type on a board with one defect class.
-  - `medium`: left or right of the topmost defect of one class (V*-style).
-  - `hard`: count defects in the left and upper half (two conditions at once).
-- **Grok** writes three things, each with a different model:
-  - `GROK_CHAIN` (default `grok-4.3`, text only): reasoning steps.
-  - `GROK_TRACE` (default `grok-4.6`, image): the reasoning that is trained on.
-  - `GROK_JUDGE` (default `grok-4.7`, image): keeps only traces that are correct for the image.
-- Sizes: 300 training samples (100 per tier), 100 validation samples (34/33/33).
-- Only traces whose final letter matches the gold answer and that pass the judge are kept.
+## Files
 
-## Training (A10, 24 GB)
+- `common.py`: zoom parsing, crop geometry, IoG, turn rendering. Shared by all stages.
+- `01_make_data.py`: question templates, chains, selector, turn-by-turn trace, judge.
+- `02_train_a10.py`: baseline evaluation, multi-image SFT, zoom-loop evaluation, GRPO, GGUF export.
+- `03_zoom_infer.py`: the zoom loop on the Mac, talking to `llama-server`.
+- `tests/test_common.py`: offline checks for zoom geometry and parsing.
 
-- SFT: 1 epoch over the 300 samples, LoRA r=16, 16-bit base model.
-- GRPO: 25 steps, 4 rollouts per prompt. Reward: 0.5 for format, 2.0 for the correct letter.
-- Evaluates the untuned model, the SFT model and the RL model on the 100 validation samples,
-  and writes `runs/results.json`.
-- Exports `runs/gguf` (Q4_K_M, with the mmproj file) for the Mac.
+## Risks to check on the first run
 
-If GRPO runs out of memory, set `num_generations=2` and `per_device_train_batch_size=2`
-in `02_train_a10.py`.
-
-## Mac inference
-
-Install llama.cpp (`brew install llama.cpp`) and run `make infer`. Check the
-`llama-mtmd-cli` flags with `llama-mtmd-cli --help` on your version.
-
-## Not included (planned for later)
-
-- Multi-turn zoom tool calls. The traces describe the region in one pass, without crops.
-- Larger datasets and the paper's full 7.1k-sample set.
+- **Multi-image input:** the zoom loop calls `tok(text=..., images=[...])`. Check this on one
+  item before the full run, since the processor signature may differ.
+- **Memory:** a trace can hold up to 7 images. `MODEL_SIDE=1024` and `MAX_SEQ=8192` are set for
+  the 24 GB A10. If training runs out of memory, lower `MAX_ZOOMS` to 4 in `config.py`.
+- **GRPO memory:** if it runs out, set `num_generations=2` and `per_device_train_batch_size=2`
+  in `02_train_a10.py`.
+- **Grok model names:** `config.py` defaults to the names in xAI's model list. Set `GROK_*`
+  environment variables to change them.
