@@ -1,8 +1,8 @@
-# LogT zoom method on PCB defects (Qwen3.5-0.8B)
+# LogT zoom method on PCB defects (Qwen3.5-4B)
 
 Implements the zoom method from [LogT (arXiv:2611.19200)](https://arxiv.org/abs/2611.19200) on the
 PCB defect dataset [Yeongkwon/pcb-defect-coco](https://huggingface.co/datasets/Yeongkwon/pcb-defect-coco)
-(MIT; synthetic defects). Grok generates the reasoning traces, Qwen3.5-0.8B is the student.
+(MIT; synthetic defects). Grok generates the reasoning traces, Qwen3.5-4B is the student.
 
 ## What the method does here
 

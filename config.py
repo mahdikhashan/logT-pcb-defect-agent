@@ -23,8 +23,9 @@ MIN_ZOOM_SIDE = 0.02            # normalised, smallest allowed zoom box side
 
 GROK_SIDE = 1536                # image size sent to Grok
 MODEL_SIDE = 1024               # image size for Qwen training and inference
-MODEL_NAME = os.environ.get("STUDENT", "unsloth/Qwen3.5-0.8B")
-LOAD_4BIT = os.environ.get("LOAD_4BIT") == "1"   # QLoRA; Unsloth advises against it for Qwen3.5
+MODEL_NAME = os.environ.get("STUDENT", "unsloth/Qwen3.5-4B")
+LOAD_4BIT = os.environ.get("LOAD_4BIT", "1") == "1"   # QLoRA, so 4B can fit a 16 GB T4. LOAD_4BIT=0 turns it off.
+# Unsloth advises against 4-bit training for Qwen3.5 (larger quantization error than usual).
 MAX_SEQ = 8192                  # multi-image conversations need the room
 
 # RL, paper Section 4.2 (off-the-shelf GRPO, multi-turn with zoom crops)

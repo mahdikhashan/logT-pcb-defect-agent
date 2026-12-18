@@ -1,4 +1,4 @@
-"""Training, run on the A10: the LogT zoom method on Qwen3.5-0.8B (paper arXiv:2611.19200).
+"""Training, run on the A10: the LogT zoom method on Qwen3.5-4B (paper arXiv:2611.19200).
 
   1. Baseline evaluation of the untuned model (evaluate.py).
   2. SFT, SFT_EPOCHS passes over the traces. Each trace is a multi-image conversation: the full board,
