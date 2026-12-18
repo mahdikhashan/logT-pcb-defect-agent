@@ -85,7 +85,7 @@ def sft(model, tok, train):
         args=SFTConfig(
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
-            num_train_epochs=1,
+            num_train_epochs=C.SFT_EPOCHS,
             # T4 (Colab) has no bf16; A10 and newer GPUs use bf16.
             fp16=not torch.cuda.is_bf16_supported(),
             bf16=torch.cuda.is_bf16_supported(),

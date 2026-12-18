@@ -26,7 +26,8 @@ MODEL_SIDE = 1024               # image size for Qwen training and inference
 MAX_SEQ = 8192                  # multi-image conversations need the room
 
 # RL, paper Section 4.2 (off-the-shelf GRPO, multi-turn with zoom crops)
-RL_STEPS = 25                   # our budget (the paper runs 100)
+RL_STEPS = 100                  # the paper runs 100
+SFT_EPOCHS = 3                  # SFT passes over the traces
 RL_PROMPTS_PER_STEP = 2         # prompts per step; each gets RL_ROLLOUTS rollouts
 RL_ROLLOUTS = 8                 # paper: 8 rollouts per prompt
 RL_LR = 1e-6                    # paper: constant 1e-6
