@@ -126,6 +126,10 @@ def token_logprobs(model, tok, turn):
     d = {k: v.to("cuda") for k, v in inputs.items()}
     d["input_ids"] = ids
     d["attention_mask"] = torch.ones_like(ids)
+    # Per-token multimodal tensors must cover the generated tokens too; they are text, so 0 = text.
+    for key in ("mm_token_type_ids", "token_type_ids"):
+        if key in d and d[key].shape[-1] == P:
+            d[key] = torch.cat([d[key], torch.zeros((1, gen.shape[0]), dtype=d[key].dtype, device="cuda")], dim=1)
     logits = model(**d).logits[0, P - 1:-1].float()
     logp = torch.log_softmax(logits, dim=-1)
     return logp.gather(-1, gen.unsqueeze(-1)).squeeze(-1)
@@ -145,6 +149,8 @@ def rl(model, tok, train):
             for _ in range(C.RL_ROLLOUTS):
                 turns, reply, _ = episode(model, tok, rec, sample=True)
                 r, ok = reward(reply, rec["answer"])
+                if len(group) == 0:   # first rollout of each prompt: show what the model wrote
+                    print("sample reply (reward %.2f, gold %s):\n%s\n---" % (r, rec["answer"], reply[-400:]), flush=True)
                 group.append((turns, r))
                 step_rewards.append(r)
                 step_correct.append(ok)
