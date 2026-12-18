@@ -14,11 +14,12 @@ PCB defect dataset [Yeongkwon/pcb-defect-coco](https://huggingface.co/datasets/Y
 | Zoom trace, turn by turn | `grok-4.6` writes each turn. A zoom crops an earlier image, and the crop goes back to the model. |
 | Quality judge | `grok-4.7` checks the finished trace against the image |
 | Keep only good traces | Right answer, at most 6 zooms, IoG ≥ 0.8 with a relevant box (medium and hard) |
-| SFT on traces | 1 epoch, multi-image conversations (board, then each crop) |
-| RL with zoom reward | GRPO, 25 steps, reward = format 0.5 + correct 2.0 + zoom hit 1.0 |
+| SFT on traces | 3 epochs, multi-image conversations (board, then each crop) |
+| RL | GRPO, 100 steps, 8 multi-turn rollouts (each zoom crop is fed back), reward = correct 1.0 + format 0.5 |
 
-**Deviation:** RL rollouts are single-turn, so the model doesn't get crop feedback during RL.
-The zoom reward is still checked against the ground-truth boxes. The paper runs multi-turn RL.
+**Chat format:** SFT, evaluation, RL and inference share one prompt and a patched chat template
+(`common.py`). Qwen3.5's own template marks only the last assistant turn the way generation starts
+every turn, which taught the model to answer without zooming.
 
 **Sizes:** 300 training traces (100 per tier) and 100 validation questions (34 easy, 33 medium, 33 hard).
 
@@ -50,7 +51,6 @@ of zooms, for three models: untuned, after SFT, and after RL.
   item before the full run, since the processor signature may differ.
 - **Memory:** a trace can hold up to 7 images. `MODEL_SIDE=1024` and `MAX_SEQ=8192` are set for
   the 24 GB A10. If training runs out of memory, lower `MAX_ZOOMS` to 4 in `config.py`.
-- **GRPO memory:** if it runs out, set `num_generations=2` and `per_device_train_batch_size=2`
-  in `02_train_a10.py`.
+- **RL memory:** if it runs out, lower `MAX_ZOOMS` or `MODEL_SIDE` in `config.py`.
 - **Grok model names:** `config.py` defaults to the names in xAI's model list. Set `GROK_*`
   environment variables to change them.

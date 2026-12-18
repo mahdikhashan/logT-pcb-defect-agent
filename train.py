@@ -1,7 +1,7 @@
 """Training, run on the A10: the LogT zoom method on Qwen3.5-0.8B (paper arXiv:2611.19200).
 
   1. Baseline evaluation of the untuned model (evaluate.py).
-  2. SFT, 1 epoch over the traces. Each trace is a multi-image conversation: the full board,
+  2. SFT, SFT_EPOCHS passes over the traces. Each trace is a multi-image conversation: the full board,
      then each zoom crop goes back as a user turn.
   3. Evaluation after SFT.
   4. RL, paper Section 4.2: off-the-shelf GRPO on the SFT model.
@@ -10,7 +10,7 @@
        for the right format. No zoom reward, as in the paper.
      - Advantage = group-normalised reward. PPO-style clipped ratio (clip-low 0.2,
        clip-high 0.315). No KL term. Learning rate 1e-6.
-     - Our budget: RL_STEPS = 25 (the paper runs 100).
+     - Our budget: RL_STEPS = 100, as in the paper.
      - One gradient update per step, so the importance ratio is 1 and the clip is inactive
        on that update. The clip is kept so the loss matches the paper's form.
   5. Evaluation after RL, then GGUF export (Q4_K_M + mmproj) for inference.py.
@@ -20,6 +20,7 @@ Untested on hardware: written without an A10 to run it on. Run a short check fir
 import json
 import os
 import random
+import time
 
 from unsloth import FastVisionModel  # import first so Unsloth patches transformers and trl
 
@@ -36,8 +37,8 @@ os.makedirs(C.RUN_DIR, exist_ok=True)
 
 def build_model():
     model, tok = FastVisionModel.from_pretrained(
-        "unsloth/Qwen3.5-0.8B",
-        load_in_4bit=False,
+        C.MODEL_NAME,
+        load_in_4bit=C.LOAD_4BIT,
         use_gradient_checkpointing="unsloth",
         max_seq_length=C.MAX_SEQ,
     )
@@ -53,7 +54,7 @@ def build_model():
         bias="none",
         random_state=3407,
     )
-    return model, tok
+    return model, K.fix_chat_template(tok)
 
 
 # ---- SFT: multi-image conversation --------------------------------------------
@@ -62,7 +63,7 @@ def sft_messages(rec):
     imgs = [model_img(load_full(p)) for p in rec["images"]]
     msgs = [{"role": "user", "content": [
         {"type": "image", "image": imgs[0]},
-        {"type": "text", "text": rec["question_text"]}]}]
+        {"type": "text", "text": K.student_prompt(rec["question_text"])}]}]
     next_crop = 1
     for turn in rec["turns"]:
         msgs.append({"role": "assistant", "content": [{"type": "text", "text": K.render_turn(turn)}]})
@@ -80,7 +81,13 @@ def sft(model, tok, train):
     trainer = SFTTrainer(
         model=model,
         tokenizer=tok,
-        data_collator=UnslothVisionDataCollator(model, tok),
+        data_collator=UnslothVisionDataCollator(
+            model, tok,
+            resize="max",                      # keep our sizes; the default shrinks images to 512 px
+            train_on_responses_only=True,      # learn the zoom and answer turns, not the prompts
+            instruction_part=K.INSTRUCTION_PART,
+            response_part=K.RESPONSE_PART,
+        ),
         train_dataset=data,
         args=SFTConfig(
             per_device_train_batch_size=1,
@@ -106,81 +113,96 @@ def sft(model, tok, train):
         ),
     )
     trainer.train()
+    model.save_pretrained(os.path.join(C.RUN_DIR, "lora_sft"))
+    tok.save_pretrained(os.path.join(C.RUN_DIR, "lora_sft"))
 
 
 # ---- RL: GRPO, paper Section 4.2 ----------------------------------------------
 
-def reward(reply, gold):
-    """Paper rewards: r = r_correct + r_format."""
-    fmt = "<reasoning>" in reply and "</reasoning>" in reply and K.parse_answer(reply) is not None
-    correct = K.parse_answer(reply) == gold
-    return (C.R_CORRECT if correct else 0.0) + (C.R_FORMAT if fmt else 0.0), correct
+def reward(replies, gold):
+    """Paper rewards: r = r_correct (1.0) + r_format (0.5). No zoom reward, as in the paper.
+    The format covers the whole episode: every turn has to follow it, not only the last one."""
+    correct = K.parse_answer(replies[-1]) == gold
+    return C.R_CORRECT * correct + C.R_FORMAT * K.format_ok(replies), correct
 
 
 def token_logprobs(model, tok, turn):
     """Per-token log-probs of one turn's generated tokens under the current policy."""
-    inputs = tok(text=turn["prompt"], images=turn["images"], return_tensors="pt")
-    P = inputs["input_ids"].shape[1]
-    gen = turn["gen"].to("cuda")
-    ids = torch.cat([inputs["input_ids"][0].to("cuda"), gen]).unsqueeze(0)
-    d = {k: v.to("cuda") for k, v in inputs.items()}
-    d["input_ids"] = ids
-    d["attention_mask"] = torch.ones_like(ids)
+    device = model.device
+    d = dict(tok(text=turn["prompt"], images=turn["images"], return_tensors="pt").to(device))
+    P = d["input_ids"].shape[1]
+    gen = turn["gen"].to(device)
+    d["input_ids"] = torch.cat([d["input_ids"], gen[None]], dim=1)
+    d["attention_mask"] = torch.ones_like(d["input_ids"])
     # Per-token multimodal tensors must cover the generated tokens too; they are text, so 0 = text.
     for key in ("mm_token_type_ids", "token_type_ids"):
         if key in d and d[key].shape[-1] == P:
-            d[key] = torch.cat([d[key], torch.zeros((1, gen.shape[0]), dtype=d[key].dtype, device="cuda")], dim=1)
-    logits = model(**d).logits[0, P - 1:-1].float()
-    logp = torch.log_softmax(logits, dim=-1)
-    return logp.gather(-1, gen.unsqueeze(-1)).squeeze(-1)
+            d[key] = torch.cat([d[key], d[key].new_zeros((1, len(gen)))], dim=1)
+    # Only the generated positions: full logits over several images do not fit on a T4.
+    logits = model(**d, logits_to_keep=len(gen) + 1).logits[0, -len(gen) - 1:-1].float()
+    return torch.log_softmax(logits, dim=-1).gather(-1, gen[:, None]).squeeze(-1)
+
+
+def check_zooms(model, tok, train, n=8):
+    """RL can only improve zooming that the SFT model already does. Stop early if it does not zoom."""
+    FastVisionModel.for_inference(model)
+    recs = random.Random(C.SEED).sample(train, min(n, len(train)))
+    rate = sum(len(episode(model, tok, r)[2]) > 0 for r in recs) / len(recs)
+    print(f"SFT check: the model zooms on {rate:.0%} of {len(recs)} training prompts", flush=True)
+    if rate < C.RL_MIN_ZOOM:
+        raise RuntimeError("The SFT model rarely zooms, so RL would be wasted. Check the SFT step first.")
 
 
 def rl(model, tok, train):
+    """GRPO over multi-turn zoom rollouts: zoom, get the crop back, continue, then answer."""
+    check_zooms(model, tok, train)
     rng = random.Random(C.SEED)
     params = [p for p in model.parameters() if p.requires_grad]
+    assert params, "No trainable weights: load the adapter with trainable=True"
     opt = torch.optim.AdamW(params, lr=C.RL_LR, betas=(0.9, 0.99), weight_decay=0.0)
-    log = []
+    out, log = os.path.join(C.RUN_DIR, "lora_rl"), []
     for step in range(C.RL_STEPS):
-        prompts = rng.sample(train, C.RL_PROMPTS_PER_STEP)
+        t0 = time.time()
         FastVisionModel.for_inference(model)
-        batch, step_rewards, step_correct = [], [], []
-        for rec in prompts:
+        batch, stats = [], []
+        for rec in rng.sample(train, C.RL_PROMPTS_PER_STEP):
             group = []
             for _ in range(C.RL_ROLLOUTS):
-                turns, reply, _ = episode(model, tok, rec, sample=True)
-                r, ok = reward(reply, rec["answer"])
-                if len(group) == 0:   # first rollout of each prompt: show what the model wrote
-                    print("sample reply (reward %.2f, gold %s):\n%s\n---" % (r, rec["answer"], reply[-400:]), flush=True)
+                turns, _, zooms = episode(model, tok, rec, sample=True)
+                replies = [t["reply"] for t in turns]
+                r, ok = reward(replies, rec["answer"])
                 group.append((turns, r))
-                step_rewards.append(r)
-                step_correct.append(ok)
+                stats.append((r, ok, K.format_ok(replies), len(zooms)))
+            if step % C.RL_SAVE_EVERY == 0:
+                print(f"sample, gold {rec['answer']}, reward {r}:\n" + "\n[crop]\n".join(replies) + "\n---", flush=True)
             rs = torch.tensor([r for _, r in group])
-            std = rs.std()
-            adv = (rs - rs.mean()) / (std + 1e-4) if std > 0 else torch.zeros_like(rs)
-            batch += [(turns, a.item()) for (turns, _), a in zip(group, adv)]
+            adv = (rs - rs.mean()) / (rs.std() + 1e-4)
+            batch += [(turns, a) for (turns, _), a in zip(group, adv.tolist()) if a != 0.0]
 
-        FastVisionModel.for_training(model)
-        opt.zero_grad()
-        total_tokens = sum(len(t["gen"]) for turns, _ in batch for t in turns) or 1
-        for turns, a in batch:
-            if a == 0.0:
-                continue
-            loss = 0.0
-            for t in turns:
-                lp = token_logprobs(model, tok, t)
-                # One update per step: the ratio is 1 here. Kept in the paper's form.
-                ratio = torch.exp(lp - lp.detach())
-                clipped = torch.clamp(ratio, 1 - C.RL_CLIP_LOW, 1 + C.RL_CLIP_HIGH)
-                loss = loss - torch.min(ratio * a, clipped * a).sum()
-            (loss / total_tokens).backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
+        if batch:   # every group tied means there is nothing to learn from this step
+            FastVisionModel.for_training(model)
+            opt.zero_grad()
+            total = sum(len(t["gen"]) for turns, _ in batch for t in turns)
+            for turns, a in batch:
+                for t in turns:          # every turn of the episode, including the zoom calls
+                    lp = token_logprobs(model, tok, t)
+                    # One update per step: the ratio is 1 here. Kept in the paper's form.
+                    ratio = torch.exp(lp - lp.detach())
+                    clipped = torch.clamp(ratio, 1 - C.RL_CLIP_LOW, 1 + C.RL_CLIP_HIGH)
+                    (-torch.min(ratio * a, clipped * a).sum() / total).backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
 
-        entry = {"step": step,
-                 "mean_reward": round(sum(step_rewards) / len(step_rewards), 3),
-                 "accuracy": round(sum(step_correct) / len(step_correct), 3)}
+        mean = [round(sum(x) / len(stats), 3) for x in zip(*stats)]
+        entry = dict(zip(("mean_reward", "accuracy", "format_ok", "mean_zooms"), mean),
+                     step=step, updated=bool(batch), seconds=round(time.time() - t0))
         log.append(entry)
         print("rl", entry, flush=True)
+        if (step + 1) % C.RL_SAVE_EVERY == 0 or step + 1 == C.RL_STEPS:
+            model.save_pretrained(out)
+            tok.save_pretrained(out)
+            with open(os.path.join(C.RUN_DIR, "rl_log.json"), "w") as f:
+                json.dump(log, f)
     return log
 
 

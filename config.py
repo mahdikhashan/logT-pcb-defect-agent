@@ -23,6 +23,8 @@ MIN_ZOOM_SIDE = 0.02            # normalised, smallest allowed zoom box side
 
 GROK_SIDE = 1536                # image size sent to Grok
 MODEL_SIDE = 1024               # image size for Qwen training and inference
+MODEL_NAME = os.environ.get("STUDENT", "unsloth/Qwen3.5-0.8B")
+LOAD_4BIT = os.environ.get("LOAD_4BIT") == "1"   # QLoRA; Unsloth advises against it for Qwen3.5
 MAX_SEQ = 8192                  # multi-image conversations need the room
 
 # RL, paper Section 4.2 (off-the-shelf GRPO, multi-turn with zoom crops)
@@ -37,6 +39,8 @@ RL_TEMP = 1.0                   # sampling temperature for rollouts
 RL_MAX_NEW = 400                # max tokens per turn in a rollout
 R_CORRECT = 1.0                 # paper: r_correct = 1 when the answer matches
 R_FORMAT = 0.5                  # paper: r_format = 0.5 when the format is followed
+RL_MIN_ZOOM = 0.5               # RL refuses to start when the SFT model zooms on fewer prompts
+RL_SAVE_EVERY = 10              # save the adapter every N steps (Colab can disconnect)
 
 # xAI (Grok), OpenAI-style chat endpoint
 XAI_URL = "https://api.x.ai/v1/chat/completions"

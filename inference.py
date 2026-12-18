@@ -45,7 +45,7 @@ class ZoomSession:
         regions = {0: (0.0, 0.0, 1.0, 1.0)}
         messages = [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": _url(self.full)}},
-            {"type": "text", "text": self.question}]}]
+            {"type": "text", "text": K.student_prompt(self.question)}]}]
         zooms = 0
         while True:
             reply = chat(messages)

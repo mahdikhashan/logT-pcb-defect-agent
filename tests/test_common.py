@@ -38,6 +38,20 @@ class ZoomTests(unittest.TestCase):
         done = {"reasoning": "done", "zoom": None, "answer": "B"}
         self.assertTrue(K.render_turn(done).endswith("Answer: B"))
 
+    def test_format_covers_every_turn(self):
+        zoom = '<reasoning>a</reasoning>\n<zoom image="0">0.1,0.1,0.5,0.5</zoom>'
+        done = "<reasoning>b</reasoning>\nAnswer: A"
+        self.assertTrue(K.format_ok([zoom, done]))
+        self.assertTrue(K.format_ok([done]))
+        self.assertFalse(K.format_ok([zoom, "Answer: A"]))
+        self.assertFalse(K.format_ok([zoom]))
+        self.assertFalse(K.format_ok(["B"]))
+
+    def test_student_prompt_drops_the_bare_letter_request(self):
+        p = K.student_prompt("Q?\n(A) x\n" + K.DIRECT)
+        self.assertNotIn("directly", p)
+        self.assertIn("<zoom image=", p)
+
 
 if __name__ == "__main__":
     unittest.main()

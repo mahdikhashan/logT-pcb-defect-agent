@@ -32,18 +32,18 @@ def model_img(im):
     return K.thumb(im, C.MODEL_SIDE)
 
 
-def load_model(adapter=None):
-    """Base Qwen3.5-0.8B, optionally with a trained LoRA adapter."""
+def load_model(adapter=None, trainable=False):
+    """Base student, optionally with a LoRA adapter (trainable=True to continue with RL)."""
     model, tok = FastVisionModel.from_pretrained(
-        "unsloth/Qwen3.5-0.8B",
-        load_in_4bit=False,
+        C.MODEL_NAME,
+        load_in_4bit=C.LOAD_4BIT,
         use_gradient_checkpointing="unsloth",
         max_seq_length=C.MAX_SEQ,
     )
     if adapter:
         from peft import PeftModel
-        model = PeftModel.from_pretrained(model, adapter)
-    return model, tok
+        model = PeftModel.from_pretrained(model, adapter, is_trainable=trainable)
+    return model, K.fix_chat_template(tok)
 
 
 def episode(model, tok, rec, sample=False):
@@ -56,11 +56,11 @@ def episode(model, tok, rec, sample=False):
     regions = {0: (0.0, 0.0, 1.0, 1.0)}
     images = [model_img(full)]
     msgs = [{"role": "user", "content": [
-        {"type": "image"}, {"type": "text", "text": rec["question_text"]}]}]
+        {"type": "image"}, {"type": "text", "text": K.student_prompt(rec["question_text"])}]}]
     turns, zooms_abs, reply = [], [], ""
     for _ in range(C.MAX_ZOOMS + 1):
-        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True)
-        inputs = tok(text=prompt, images=list(images), return_tensors="pt").to("cuda")
+        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+        inputs = tok(text=prompt, images=list(images), return_tensors="pt").to(model.device)
         gen_kwargs = dict(max_new_tokens=C.RL_MAX_NEW, use_cache=True)
         if sample:
             gen_kwargs.update(do_sample=True, temperature=C.RL_TEMP)
@@ -69,7 +69,7 @@ def episode(model, tok, rec, sample=False):
         out = model.generate(**inputs, **gen_kwargs)
         gen = out[0][inputs["input_ids"].shape[1]:]
         reply = tok.decode(gen, skip_special_tokens=True)
-        turns.append({"prompt": prompt, "images": list(images), "gen": gen.detach().cpu()})
+        turns.append({"prompt": prompt, "images": list(images), "gen": gen.detach().cpu(), "reply": reply})
         zooms = K.parse_zoom(reply)
         if zooms and len(zooms_abs) < C.MAX_ZOOMS:
             iid, box = zooms[0]
@@ -89,9 +89,10 @@ def episode(model, tok, rec, sample=False):
 
 def evaluate(name, model, tok, val):
     FastVisionModel.for_inference(model)
-    right, hits, counts = {}, {}, []
+    right, hits, counts, fmt = {}, {}, [], []
     for rec in val:
-        _, reply, zooms_abs = episode(model, tok, rec, sample=False)
+        turns, reply, zooms_abs = episode(model, tok, rec, sample=False)
+        fmt.append(K.format_ok([x["reply"] for x in turns]))
         t = rec["tier"]
         right.setdefault(t, []).append(K.parse_answer(reply) == rec["answer"])
         hits.setdefault(t, []).append(K.hit(zooms_abs, rec["relevant"]) if rec["relevant"] else False)
@@ -100,6 +101,7 @@ def evaluate(name, model, tok, val):
     summary["all"] = round(sum(sum(v) for v in right.values()) / len(val), 3)
     summary["zoom_hit"] = round(sum(sum(v) for v in hits.values()) / len(val), 3)
     summary["mean_zooms"] = round(sum(counts) / len(counts), 2)
+    summary["format_ok"] = round(sum(fmt) / len(fmt), 3)
     print(name, summary, flush=True)
     return summary
 

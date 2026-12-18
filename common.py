@@ -84,3 +84,44 @@ def render_turn(turn):
         coords = ",".join(f"{v:.3f}" for v in z["box"])
         return body + f'\n<zoom image="{z["image_id"]}">{coords}</zoom>'
     return body + f"\nAnswer: {turn['answer']}"
+
+
+# ---- What the student sees: one prompt and one chat format for SFT, evaluation, RL, inference ----
+
+DIRECT = "Answer with the option's letter from the given choices directly."
+INSTRUCTIONS = """You can zoom into the image before answering.
+In every turn, first describe what you see inside <reasoning></reasoning>. Then do one of these:
+- zoom in: <zoom image="ID">x0,y0,x1,y1</zoom>
+- finish: Answer: X (X is the option letter)
+Image 0 is the full board, and each zoom adds the next image. Box values go from 0 to 1 inside the image you name."""
+
+# Generation starts every assistant turn with this, so every trained turn must start with it too.
+RESPONSE_PART = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+INSTRUCTION_PART = "<|im_start|>user\n"
+
+
+def student_prompt(question):
+    """The stored question asks for a bare letter, which contradicts the zoom format. Replace that line."""
+    return question.replace(DIRECT, "").strip() + "\n\n" + INSTRUCTIONS
+
+
+def fix_chat_template(tok):
+    """Qwen3.5's template adds the empty think block only to the last assistant turn. In a zoom
+    conversation that marks final answers, while generation puts it before every turn, so the
+    trained model answers at once and never zooms. Add the block to every assistant turn."""
+    old, new = "{%- if loop.index0 > ns.last_query_index %}", "{%- if true %}"
+    for t in {id(x): x for x in (tok, getattr(tok, "tokenizer", tok))}.values():
+        tpl = t.chat_template
+        if old in tpl:
+            t.chat_template = tpl.replace(old, new)
+        elif new not in tpl:
+            raise RuntimeError("Unexpected chat template: cannot apply the zoom fix")
+    return tok
+
+
+def format_ok(replies):
+    """Every turn reasons; every turn but the last makes one zoom call; the last one answers."""
+    if not replies or any(not re.search(r"<reasoning>.+?</reasoning>", r, re.S) for r in replies):
+        return False
+    return (all(len(parse_zoom(r)) == 1 for r in replies[:-1])
+            and not parse_zoom(replies[-1]) and parse_answer(replies[-1]) is not None)
