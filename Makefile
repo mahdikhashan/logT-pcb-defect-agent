@@ -2,9 +2,10 @@ PY ?= python3
 GPU_HOST ?= user@a10-host
 GPU_DIR ?= ~/pcb_vlm
 HF_DATASET ?= mahdikhashan/pcb-defect-logt-zoom
+HF_TINY ?= nanoman1/pcb-logt-tiny-data   # 100 train traces, 33 validation questions
 RUN_GGUF ?= runs/gguf
 
-.PHONY: help setup test build-data-dryrun build-data push-data pull-data \
+.PHONY: help setup test build-data-dryrun build-data push-data pull-data pull-tiny train-tiny \
         sync-gpu train-gpu eval-gpu fetch-gguf serve infer app check clean
 
 help:
@@ -13,6 +14,7 @@ help:
 	@echo "  make build-data          build traces with Grok (needs XAI_API_KEY)"
 	@echo "  make push-data           upload data/ to the Hugging Face dataset $(HF_DATASET)"
 	@echo "  make pull-data           download the dataset into ./data"
+	@echo "  make pull-tiny           download the tiny dataset (100 train, 33 val) into ./data"
 	@echo "Train and evaluate (A10)"
 	@echo "  make sync-gpu            copy code to the A10 host (GPU_HOST=user@host)"
 	@echo "  make train-gpu           train.py: baseline, SFT, RL, export"
@@ -50,6 +52,12 @@ pull-data:
 sync-gpu:
 	ssh $(GPU_HOST) "mkdir -p $(GPU_DIR)"
 	rsync -av --exclude '.venv' --exclude 'runs' --exclude 'data' ./ $(GPU_HOST):$(GPU_DIR)/
+
+pull-tiny:
+	hf download $(HF_TINY) --repo-type dataset --local-dir .
+
+train-tiny:
+	ssh $(GPU_HOST) "cd $(GPU_DIR) && make pull-tiny && python3 train.py"
 
 train-gpu:
 	ssh $(GPU_HOST) "cd $(GPU_DIR) && make pull-data && python3 train.py"
