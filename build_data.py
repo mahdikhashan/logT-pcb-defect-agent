@@ -17,12 +17,14 @@ Usage:
   python 01_make_data.py             # full run
 """
 import argparse
+import io
 import json
 import os
 import random
 import re
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -35,6 +37,12 @@ import config as C
 import prompts as P
 
 lock = threading.Lock()
+stop = threading.Event()       # set when the account cannot be used any more
+
+
+class AccountError(Exception):
+    """The API key is invalid or the account has no credit."""
+
 QA_TYPE = {"easy": "perception_single", "medium": "perception_multi", "hard": "counting"}
 
 
@@ -59,8 +67,29 @@ def grok(model, content, max_tokens=600, temperature=0.2):
         "Authorization": f"Bearer {C.XAI_KEY}",
         "Content-Type": "application/json",
     })
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.loads(r.read())["choices"][0]["message"]["content"]
+    for attempt in range(5):
+        if stop.is_set():
+            raise AccountError("stopped")
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return json.loads(r.read())["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 402):          # bad key or no credit: every later call fails too
+                stop.set()
+                raise AccountError(f"HTTP {e.code}: {e.read()[:200].decode(errors='replace')}")
+            if e.code != 429 and e.code < 500 or attempt == 4:
+                raise
+        time.sleep(5 * 2 ** attempt)          # rate limit or server error: wait, then try again
+
+
+def check_account():
+    """One tiny request per model, so a bad key or empty account shows up before any real work."""
+    for model in sorted({C.MODEL_QA, C.MODEL_CHAIN, C.MODEL_SELECT, C.MODEL_TRACE, C.MODEL_JUDGE}):
+        try:
+            grok(model, [{"type": "text", "text": "Reply with ok."}], max_tokens=5)
+        except (AccountError, urllib.error.URLError, OSError) as e:
+            sys.exit(f"API check failed for {model}: {e}")
+        print(f"API check: {model} ok", flush=True)
 
 
 def parse_json(text):
@@ -167,6 +196,12 @@ SPECS = {"easy": spec_easy, "medium": spec_medium, "hard": spec_hard}
 
 
 def make_item(tier, items, rng, used):
+    """Pick an unused image. The lock covers choosing and marking, so two tiers never share one."""
+    with lock:
+        return _make_item(tier, items, rng, used)
+
+
+def _make_item(tier, items, rng, used):
     pool = [it for it in items if it["file"] not in used]
     for _ in range(50):
         try:
@@ -179,8 +214,7 @@ def make_item(tier, items, rng, used):
     opts = list(spec["options"])
     rng.shuffle(opts)
     letters = [chr(65 + i) for i in range(len(opts))]
-    with lock:
-        used.add(it["file"])
+    used.add(it["file"])
     return {
         "id": f"{it['split']}_{os.path.splitext(it['file'])[0]}_{tier}",
         "tier": tier,
@@ -233,8 +267,12 @@ def ensure_image(rec):
     path = os.path.join(C.IMG_DIR, rec["split"], rec["file"])
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(http_get(f"{C.HF_BASE}/{rec['split']}/{rec['file']}"))
+        data = http_get(f"{C.HF_BASE}/{rec['split']}/{rec['file']}")
+        Image.open(io.BytesIO(data)).load()     # raises on a broken or partial download
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)                   # never leaves a half-written image behind
     return path
 
 
@@ -417,10 +455,10 @@ def strip(rec):
         "letters": rec["letters"]}
 
 
-def fill(tier, items, n, rng, used, fn, workers):
+def fill(tier, items, n, rng, used, fn, workers, keep=None):
     """Collect n accepted records for a tier, running fn over candidates in parallel batches."""
     out, tries = [], 0
-    while len(out) < n and tries < 800:
+    while len(out) < n and tries < 800 and not stop.is_set():
         batch = []
         for _ in range(workers * 2):
             try:
@@ -436,6 +474,8 @@ def fill(tier, items, n, rng, used, fn, workers):
         for res in results:
             if res is not None and len(out) < n:
                 out.append(res)
+                if keep:
+                    keep(res)
         print(f"{tier}: {len(out)}/{n} after {tries} candidates", flush=True)
     return out
 
@@ -443,6 +483,9 @@ def fill(tier, items, n, rng, used, fn, workers):
 def safe(fn, rec):
     try:
         return fn(rec)
+    except AccountError as e:
+        print("ACCOUNT PROBLEM, stopping:", e, flush=True)
+        return None
     except (json.JSONDecodeError, KeyError, IndexError, ValueError, TypeError,
             urllib.error.URLError, OSError) as e:
         print("reject:", type(e).__name__, str(e)[:120], flush=True)
@@ -480,7 +523,7 @@ def merge_shards():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--stage", choices=["val", "train", "merge"], default="val",
+    ap.add_argument("--stage", choices=["val", "train", "merge", "check"], default="val",
                     help="val: validation set. train: one shard of traces. merge: join shards.")
     ap.add_argument("--shard", type=int, default=0, help="which shard this process builds")
     ap.add_argument("--shards", type=int, default=4, help="how many parallel pipelines")
@@ -494,6 +537,21 @@ def main():
     train_items = load_split("train")
     val_items = load_split("val")
     counts = dict(zip(C.TIERS, C.VAL_COUNTS))
+
+    if args.stage == "check":
+        # Test the key, and count the images in the range that can still give a question.
+        used = existing_train_files() | {json.loads(x)["file"] for x in open(C.VAL_FILE)}
+        pool = [it for it in train_items[args.start or 0:args.end] if it["file"] not in used]
+        print(f"unused images in this range: {len(pool)}", flush=True)
+        for tier in C.TIERS:
+            marked = set()
+            try:
+                while True:
+                    make_item(tier, pool, random.Random(0), marked)
+            except RuntimeError:
+                print(f"  usable for {tier}: {len(marked)}", flush=True)
+        check_account()
+        return
 
     if args.dry_run:
         used, val = set(), []
@@ -510,11 +568,11 @@ def main():
     os.makedirs(C.DATA_DIR, exist_ok=True)
     workers = C.WORKERS
 
-    def run_tiers(items, n_per_tier, fn, used, seed_offset):
+    def run_tiers(items, n_per_tier, fn, used, seed_offset, keep=None):
         """All three tiers at once. Each tier has its own RNG; the used-image set is shared."""
         def job(i, tier):
             return fill(tier, items, n_per_tier[tier], random.Random(C.SEED + seed_offset + i),
-                        used, fn, workers)
+                        used, fn, workers, keep)
         with ThreadPoolExecutor(max_workers=len(C.TIERS)) as ex:
             futures = [ex.submit(job, i, t) for i, t in enumerate(C.TIERS)]
             return [r for f in futures for r in f.result()]
@@ -540,12 +598,20 @@ def main():
         shard_items = [it for i, it in pool if (i % args.shards) == args.shard]
         per_tier = {t: -(-C.TRAIN_PER_TIER // args.shards) for t in C.TIERS}   # ceil(100/shards)
         used = existing_train_files()   # never reuse an image that already has a kept trace
-        kept = run_tiers(shard_items, per_tier, process, used, seed_offset=100 + 10 * args.shard)
+        free = sum(it["file"] not in used for it in shard_items)
+        print(f"shard {args.shard}: {free} of {len(shard_items)} images are unused", flush=True)
+        if not free:
+            sys.exit("No unused images in this range: nothing to do")
+        check_account()
         out = os.path.join(C.DATA_DIR, f"sft_train.{tag}{args.shard}.jsonl")
-        with open(out, "w") as f:
-            for r in kept:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        print("wrote", out, Counter(r["tier"] for r in kept), flush=True)
+
+        def keep(rec):      # append at once: stopping early or rerunning a range loses nothing
+            with lock, open(out, "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        kept = run_tiers(shard_items, per_tier, process, used, 100 + 10 * args.shard, keep)
+        print("STOPPED EARLY" if stop.is_set() else "FINISHED", out, "new traces:",
+              len(kept), dict(Counter(r["tier"] for r in kept)), flush=True)
 
 
 if __name__ == "__main__":
