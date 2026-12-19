@@ -21,7 +21,12 @@ PCB defect dataset [Yeongkwon/pcb-defect-coco](https://huggingface.co/datasets/Y
 (`common.py`). Qwen3.5's own template marks only the last assistant turn the way generation starts
 every turn, which taught the model to answer without zooming.
 
-**Sizes:** 300 training traces (100 per tier) and 100 validation questions (34 easy, 33 medium, 33 hard).
+**Data:** [nanoman1/pcb-logt-large-data](https://huggingface.co/datasets/nanoman1/pcb-logt-large-data)
+has 504 training traces and 86 validation questions. `make pull-data` downloads it. The first small set is
+[nanoman1/pcb-logt-tiny-data](https://huggingface.co/datasets/nanoman1/pcb-logt-tiny-data) (`make pull-tiny`).
+
+**Notebook:** `train_colab.ipynb` runs SFT and RL on a Kaggle or Colab T4. SFT saves checkpoints and
+continues from the last one if the session ends.
 
 ## Run order
 

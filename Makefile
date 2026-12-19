@@ -1,7 +1,7 @@
 PY ?= python3
 GPU_HOST ?= user@a10-host
 GPU_DIR ?= ~/pcb_vlm
-HF_DATASET ?= mahdikhashan/pcb-defect-logt-zoom
+HF_DATASET ?= nanoman1/pcb-logt-large-data
 HF_TINY ?= nanoman1/pcb-logt-tiny-data   # 100 train traces, 33 validation questions
 RUN_GGUF ?= runs/gguf
 
@@ -47,7 +47,7 @@ push-data:
 	  --commit-message "Zoom traces and validation set"
 
 pull-data:
-	hf download $(HF_DATASET) --repo-type dataset --local-dir .
+	hf download $(HF_DATASET) --repo-type dataset --include "data/*" --local-dir .
 
 sync-gpu:
 	ssh $(GPU_HOST) "mkdir -p $(GPU_DIR)"

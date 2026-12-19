@@ -9,7 +9,8 @@ Stages, each with the paper's prompt (see prompts.py) and our dataset's values:
      zoom calls crop the image and the crop goes back to the model.
   5. Judge (MODEL_JUDGE): checks the finished trace against the image.
 A training trace is kept when its final answer matches, it has at most MAX_ZOOMS zooms,
-medium and hard traces zoom onto a relevant box (IoG >= IOG_THRESH), and the judge passes.
+its last zoom contains a defect (IoG >= IOG_THRESH), and the judge passes. A rejected trace is
+written again with the reason, up to ATTEMPTS times.
 
 Usage:
   export XAI_API_KEY=your_key
@@ -228,6 +229,7 @@ def _make_item(tier, items, rng, used):
         "answer_text": spec["answer"],
         "answer": letters[opts.index(spec["answer"])],
         "relevant": spec["relevant"],
+        "defect": pretty(next(b["cls"] for b in it["boxes"] if b["box"] == spec["relevant"][0])),
     }
 
 
@@ -302,7 +304,8 @@ def qa_generate(rec, full):
         parts.append((f"Cropped image {k} (corresponds to red box {k}):", focus_crop(full, box)))
     task = (f"\n## This task\nInput image size: {W}x{H}. "
             f"Red boxes (normalised x0,y0,x1,y1): {json.dumps(red)}.\n"
-            f"Question type: {QA_TYPE[rec['tier']]}.\n"
+            f"Annotated defect type in the red boxes: {rec['defect']}.\n"
+            f"Question type: {QA_TYPE[rec['tier']]}. Answer options: {', '.join(rec['options'])}.\n"
             f"Keep this condition exactly (same target, same area, same comparison): {rec['stem']}\n"
             "Generate one question and its brief answer. The answer must be exactly what the "
             "boxes show for this question. If the question type does not fit, return valid false.\n"
@@ -355,7 +358,18 @@ def select_chain(rec, chains):
 
 # ---- Stage 4: trace generator (paper Figure 8), one turn at a time -------------
 
-def trace_turn_prompt(rec, chain, turns, force_answer):
+def boxes_in(region, boxes):
+    """Ground-truth boxes in the coordinates of one image (a region of the board)."""
+    x0, y0, x1, y1 = region
+    out = []
+    for b in boxes:
+        c = [(b[0] - x0) / (x1 - x0), (b[1] - y0) / (y1 - y0), (b[2] - x0) / (x1 - x0), (b[3] - y0) / (y1 - y0)]
+        if min(c[2], 1) > max(c[0], 0) and min(c[3], 1) > max(c[1], 0):
+            out.append([round(min(max(v, 0), 1), 3) for v in c])
+    return out
+
+
+def trace_turn_prompt(rec, chain, turns, force_answer, regions, feedback):
     """Paper Figure 8 input. The correct answer is not given to the generator."""
     steps = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(chain))
     so_far = json.dumps(turns, ensure_ascii=False) if turns else "none yet"
@@ -365,12 +379,17 @@ def trace_turn_prompt(rec, chain, turns, force_answer):
             f"\n## This task\nInput image size: {rec['size'][0]}x{rec['size'][1]}. "
             "Image 0 is the original board with red boxes for the ground-truth region(s). "
             "The ground-truth crops are shown as annotations.\n"
+            "Ground-truth boxes in each image's own coordinates (use them to place zooms, never mention them):\n"
+            + "\n".join(f"- image {i}: {boxes_in(r, rec['relevant']) or 'none visible'}" for i, r in regions.items()) + "\n"
+            "The last zoom before the answer must contain a ground-truth box completely. Claim only "
+            "what the image really shows; if a detail is unclear, say so or zoom, do not invent it.\n"
+            + (f"An earlier attempt was rejected for this reason, avoid it: {feedback}\n" if feedback else "") +
             f"Question:\n{rec['question_text']}\n\n"
             f"Logic chain:\n{steps}\n\n"
             f"Turns so far:\n{so_far}\n\n{rule}")
 
 
-def trace_episode(rec, full, chain):
+def trace_episode(rec, full, chain, feedback=""):
     """Zoom trace. Returns (turns, crop_images, zoom_abs) or None when it fails."""
     board = draw_regions(full, rec["relevant"])
     gt_crops = [focus_crop(full, b) for b in rec["relevant"][:3]]
@@ -381,7 +400,7 @@ def trace_episode(rec, full, chain):
         force = k == C.MAX_ZOOMS
         parts = [(f"Image {i}:", im) for i, im in enumerate(images)]
         parts += [(f"Annotation, ground-truth crop {j + 1}:", g) for j, g in enumerate(gt_crops)]
-        content = labelled(parts) + [{"type": "text", "text": trace_turn_prompt(rec, chain, turns, force)}]
+        content = labelled(parts) + [{"type": "text", "text": trace_turn_prompt(rec, chain, turns, force, regions, feedback)}]
         out = parse_json(grok(C.MODEL_TRACE, content, max_tokens=500))
         reasoning = str(out.get("reasoning", "")).strip()
         zoom = out.get("zoom")
@@ -413,31 +432,40 @@ def judge(rec, images, turns):
               'Return only JSON: {"pass": true or false, "reason": "short reason"}')
     out = parse_json(grok(C.MODEL_JUDGE, labelled(parts) + [{"type": "text", "text": prompt}],
                           max_tokens=200, temperature=0))
-    return bool(out.get("pass"))
+    return bool(out.get("pass")), str(out.get("reason", ""))
 
 
 # ---- Full training item -------------------------------------------------------
 
 def process(rec):
     """Stages 1 to 5 for one training question. Returns the kept record or None."""
-    if qa_stage(rec) is None:
-        return None
+    if all(qa_stage(rec) is None for _ in range(C.ATTEMPTS)):
+        return dropped(rec, "question does not match the label")
     full = Image.open(ensure_image(rec)).convert("RGB")
+    board = draw_regions(full, rec["relevant"])
     chains = make_chains(rec)
     chain_type = select_chain(rec, chains)
-    chain = chains[chain_type]
-    ep = trace_episode(rec, full, chain)
-    if ep is None:
-        return None
-    turns, crops, zooms_abs = ep
-    if turns[-1]["answer"] != rec["answer"]:
-        return None
-    hit = K.hit(zooms_abs, rec["relevant"])
-    if rec["tier"] != "easy" and not hit:
-        return None
-    board = draw_regions(full, rec["relevant"])
-    if not judge(rec, [board] + crops, turns):
-        return None
+    chain, why = chains[chain_type], ""
+    for attempt in range(C.ATTEMPTS):           # a rejected trace is written again with the reason
+        try:
+            ep = trace_episode(rec, full, chain, why)
+        except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError):
+            ep = None
+        if ep is None:
+            why = "a reply was not valid JSON or had an invalid zoom box"
+            continue
+        turns, crops, zooms_abs = ep
+        hit = K.hit(zooms_abs[-1:], rec["relevant"])
+        if turns[-1]["answer"] != rec["answer"]:
+            why = "the final answer was wrong; look at the defects again"
+        elif not hit:
+            why = "the last zoom did not contain the defect"
+        else:
+            passed, why = judge(rec, [board] + crops, turns)
+            if passed:
+                break
+    else:
+        return dropped(rec, why)
 
     crop_dir = os.path.join(C.CROP_DIR, rec["id"])
     os.makedirs(crop_dir, exist_ok=True)
@@ -447,7 +475,11 @@ def process(rec):
         im.convert("RGB").save(p, "JPEG", quality=92)
         images.append(rel(p))
     return {**strip(rec), "chain_type": chain_type, "chain": chain, "images": images,
-            "turns": turns, "zoom_hit": hit}
+            "turns": turns, "zoom_hit": hit, "attempts": attempt + 1}
+
+
+def dropped(rec, why):
+    print(f"dropped {rec['id']}: {why[:200]}", flush=True)
 
 
 def strip(rec):

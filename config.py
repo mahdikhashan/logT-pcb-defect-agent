@@ -31,6 +31,7 @@ MAX_SEQ = 8192                  # multi-image conversations need the room
 # RL, paper Section 4.2 (off-the-shelf GRPO, multi-turn with zoom crops)
 RL_STEPS = 100                  # the paper runs 100
 SFT_EPOCHS = 3                  # SFT passes over the traces
+SFT_SAVE_STEPS = 25             # SFT checkpoint interval, so a lost session can continue
 RL_PROMPTS_PER_STEP = 2         # prompts per step; each gets RL_ROLLOUTS rollouts
 RL_ROLLOUTS = 8                 # paper: 8 rollouts per prompt
 RL_LR = 1e-6                    # paper: constant 1e-6
@@ -52,6 +53,8 @@ MODEL_SELECT = os.environ.get("GROK_SELECT", "grok-4.3")   # text: picks one cha
 MODEL_TRACE = os.environ.get("GROK_TRACE", "grok-4.6")     # image: zoom trace, turn by turn
 MODEL_JUDGE = os.environ.get("GROK_JUDGE", "grok-4.7")     # image: checks the finished trace
 WORKERS = 4                     # parallel calls per tier; 3 tiers x 4 shards = 48 in flight
+
+ATTEMPTS = 3                    # tries per image; a retry is told why the last trace was rejected
 
 SFT_FILE = os.path.join(DATA_DIR, "sft_train.jsonl")       # also the RL prompt set
 VAL_FILE = os.path.join(DATA_DIR, "val.jsonl")

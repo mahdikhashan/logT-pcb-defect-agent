@@ -59,9 +59,11 @@ def episode(model, tok, rec, sample=False):
         {"type": "image"}, {"type": "text", "text": K.student_prompt(rec["question_text"])}]}]
     turns, zooms_abs, reply = [], [], ""
     for _ in range(C.MAX_ZOOMS + 1):
-        prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+        prompt = K.generation_prompt(tok, msgs)
         inputs = tok(text=prompt, images=list(images), return_tensors="pt").to(model.device)
-        gen_kwargs = dict(max_new_tokens=C.RL_MAX_NEW, use_cache=True)
+        # The model config only stops at <|endoftext|>; a turn ends at <|im_end|>. Without this the
+        # model keeps going and writes the next user turn itself.
+        gen_kwargs = dict(max_new_tokens=C.RL_MAX_NEW, use_cache=True, eos_token_id=K.turn_end_id(tok))
         if sample:
             gen_kwargs.update(do_sample=True, temperature=C.RL_TEMP)
         else:

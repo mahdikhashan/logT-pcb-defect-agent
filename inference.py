@@ -27,7 +27,8 @@ def _url(im):
 
 
 def chat(messages):
-    body = json.dumps({"messages": messages, "temperature": 0, "max_tokens": 400}).encode()
+    body = json.dumps({"messages": messages, "temperature": 0, "max_tokens": 400,
+                       "chat_template_kwargs": {"enable_thinking": False}}).encode()
     req = urllib.request.Request(SERVER, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read())["choices"][0]["message"]["content"]

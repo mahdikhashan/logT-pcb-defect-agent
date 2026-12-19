@@ -119,6 +119,19 @@ def fix_chat_template(tok):
     return tok
 
 
+def generation_prompt(tok, msgs):
+    """Prompt text for the next turn. Qwen3.5-4B opens a thinking block by default, but the traces are
+    trained with an empty one (RESPONSE_PART), so thinking has to be off."""
+    prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    if not prompt.endswith(RESPONSE_PART):
+        raise RuntimeError("The generation prompt does not match the trained turns")
+    return prompt
+
+
+def turn_end_id(tok):
+    return getattr(tok, "tokenizer", tok).convert_tokens_to_ids("<|im_end|>")
+
+
 def format_ok(replies):
     """Every turn reasons; every turn but the last makes one zoom call; the last one answers."""
     if not replies or any(not re.search(r"<reasoning>.+?</reasoning>", r, re.S) for r in replies):

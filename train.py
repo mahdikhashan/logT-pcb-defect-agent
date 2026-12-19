@@ -20,6 +20,7 @@ Untested on hardware: written without an A10 to run it on. Run a short check fir
 import json
 import os
 import random
+import shutil
 import time
 
 from unsloth import FastVisionModel  # import first so Unsloth patches transformers and trl
@@ -76,7 +77,13 @@ def sft_messages(rec):
 
 
 def sft(model, tok, train):
+    """SFT on the traces. Saves a checkpoint every SFT_SAVE_STEPS steps; if the session dies, call it
+    again on a freshly loaded model and it continues from the last checkpoint."""
     FastVisionModel.for_training(model)
+    ckpt_dir = os.path.join(C.RUN_DIR, "sft")
+    resume = os.path.isdir(ckpt_dir) and any(d.startswith("checkpoint-") for d in os.listdir(ckpt_dir))
+    if resume:
+        print("continuing SFT from the last checkpoint in", ckpt_dir, flush=True)
     data = [{"messages": sft_messages(r)} for r in train]
     trainer = SFTTrainer(
         model=model,
@@ -103,8 +110,10 @@ def sft(model, tok, train):
             weight_decay=0.001,
             lr_scheduler_type="linear",
             seed=3407,
-            output_dir=os.path.join(C.RUN_DIR, "sft"),
-            save_strategy="no",
+            output_dir=ckpt_dir,
+            save_strategy="steps",
+            save_steps=C.SFT_SAVE_STEPS,
+            save_total_limit=1,
             report_to="none",
             remove_unused_columns=False,
             dataset_text_field="",
@@ -112,9 +121,10 @@ def sft(model, tok, train):
             max_length=C.MAX_SEQ,
         ),
     )
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume)
     model.save_pretrained(os.path.join(C.RUN_DIR, "lora_sft"))
     tok.save_pretrained(os.path.join(C.RUN_DIR, "lora_sft"))
+    shutil.rmtree(ckpt_dir, ignore_errors=True)     # finished: the next SFT run starts fresh
 
 
 # ---- RL: GRPO, paper Section 4.2 ----------------------------------------------
