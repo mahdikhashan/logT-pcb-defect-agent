@@ -12,7 +12,7 @@ class ZoomTests(unittest.TestCase):
     def test_parse_zoom_and_answer(self):
         text = '<reasoning>x</reasoning>\n<zoom image="0">0.10,0.20,0.30,0.40</zoom>'
         self.assertEqual(K.parse_zoom(text), [(0, [0.1, 0.2, 0.3, 0.4])])
-        self.assertEqual(K.parse_answer("blah\nAnswer: (C)"), "C")
+        self.assertEqual(K.parse_answer("blah\nAnswer: mouse bite"), "mouse bite")
         self.assertIsNone(K.parse_answer("no answer here"))
 
     def test_to_absolute_maps_crop_back_to_board(self):

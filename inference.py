@@ -22,7 +22,7 @@ SERVER = os.environ.get("LLAMA_SERVER", "http://localhost:8080/v1/chat/completio
 
 def _url(im):
     buf = io.BytesIO()
-    K.thumb(im.convert("RGB"), C.MODEL_SIDE).save(buf, "JPEG", quality=92)
+    K.student_view(im.convert("RGB")).save(buf, "JPEG", quality=92)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 

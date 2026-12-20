@@ -12,16 +12,11 @@ HF_BASE = "https://huggingface.co/datasets/Yeongkwon/pcb-defect-coco/resolve/mai
 CLASSES = ["missing_hole", "mouse_bite", "open_circuit", "short", "spur", "spurious_copper"]
 
 SEED = 7
-TIERS = ["easy", "medium", "hard"]
-TRAIN_PER_TIER = 100            # 300 SFT and RL samples
-VAL_COUNTS = [34, 33, 33]       # 100 validation samples
-
 # Zoom method (paper: Fu et al., LogT, arXiv:2611.19200)
 MAX_ZOOMS = 6                   # paper caps zoom calls at 6
 IOG_THRESH = 0.8                # a zoom counts as correct when IoG >= 0.8
-MIN_ZOOM_SIDE = 0.02            # normalised, smallest allowed zoom box side
+MIN_ZOOM_SIDE = 0.01            # normalised, smallest allowed zoom box side
 
-GROK_SIDE = 1536                # image size sent to Grok
 MODEL_SIDE = 1024               # image size for Qwen training and inference
 MODEL_NAME = os.environ.get("STUDENT", "unsloth/Qwen3.5-4B")
 LOAD_4BIT = os.environ.get("LOAD_4BIT", "1") == "1"   # QLoRA, so 4B can fit a 16 GB T4. LOAD_4BIT=0 turns it off.
@@ -44,17 +39,31 @@ R_FORMAT = 0.5                  # paper: r_format = 0.5 when the format is follo
 RL_MIN_ZOOM = 0.5               # RL refuses to start when the SFT model zooms on fewer prompts
 RL_SAVE_EVERY = 10              # save the adapter every N steps (Colab can disconnect)
 
-# xAI (Grok), OpenAI-style chat endpoint
-XAI_URL = "https://api.x.ai/v1/chat/completions"
-XAI_KEY = os.environ.get("XAI_API_KEY", "")
-MODEL_QA = os.environ.get("GROK_QA", "grok-4.5")           # image: QA generator (paper Figure 7)
-MODEL_CHAIN = os.environ.get("GROK_CHAIN", "grok-4.3")     # text: multi-hop and exhaustive chains
-MODEL_SELECT = os.environ.get("GROK_SELECT", "grok-4.3")   # text: picks one chain
-MODEL_TRACE = os.environ.get("GROK_TRACE", "grok-4.6")     # image: zoom trace, turn by turn
-MODEL_JUDGE = os.environ.get("GROK_JUDGE", "grok-4.7")     # image: checks the finished trace
-WORKERS = 4                     # parallel calls per tier; 3 tiers x 4 shards = 48 in flight
+# Data engine (paper Section 3). One model plays the QA generator (paper: Qwen2.5-VL-72B), the QA judge,
+# chain selector and trace generator (paper: a 106B VLM) and the chain generator (paper: GPT-OSS-120B).
+API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+TOKEN_FILE = os.path.join(ROOT, ".TOKEN")   # ignored by git
+RPM = 40                        # account limit, shared by all threads and processes
+THREADS = 24                    # boards in progress at once in one process
+THINKING = True                 # the model reasons before it replies; the reasoning is not stored
+API_SIDE = 2048                 # longest image side sent to the API
+API_MAX_TOKENS = 8000
+API_TRIES = 12                  # tries per request during rate limits and outages
+FORMAT_TRIES = 3                # tries for a reply in the right format
+BOX_UNITS = "pixel"             # what the trace generator writes: "pixel" as in the paper, or "1000"
 
-ATTEMPTS = 3                    # tries per image; a retry is told why the last trace was rejected
+BOARDS_FILE = os.path.join(ROOT, "tiny_boards.txt")     # the 100 boards of the tiny dataset
+MAX_BOX_AREA = 0.01             # paper: boxes above 1% of the image are dropped
+PAIR_SHARE = 0.5                # share of two-object questions (the paper gives no number)
+CONTEXT_SCALE = 5               # contextual crop: "several times larger" than the box
+MAX_DRAWS = 6                   # new random objects for a board when its candidates are rejected
+
+# Difficulty check: average@8 of the untrained student without tools, at temperature 0.8
+EASY_SAMPLES = 8
+STUDENT_GGUF = "unsloth/Qwen3.5-4B-GGUF:Q4_K_M"
+STUDENT_URL = "http://127.0.0.1:8089"
 
 SFT_FILE = os.path.join(DATA_DIR, "sft_train.jsonl")       # also the RL prompt set
 VAL_FILE = os.path.join(DATA_DIR, "val.jsonl")
+VAL_URL = "https://huggingface.co/datasets/nanoman1/pcb-logt-tiny-data/resolve/main/data/val.jsonl"

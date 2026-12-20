@@ -17,6 +17,7 @@
 
 Untested on hardware: written without an A10 to run it on. Run a short check first.
 """
+import gc
 import json
 import os
 import random
@@ -76,6 +77,37 @@ def sft_messages(rec):
     return msgs
 
 
+def fit_memory(model, collator, data):
+    """Try one forward and backward pass on the longest trace. If it does not fit, leave out the traces
+    with that many images and try the next size, so SFT cannot run out of memory hours later."""
+    size = lambda d: sum(p["type"] == "image" for m in d["messages"] for p in m["content"])
+    chars = lambda d: sum(len(p.get("text", "")) for m in d["messages"] for p in m["content"])
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    while data:
+        longest = max(data, key=lambda d: (size(d), chars(d)))
+        batch = loss = None
+        try:
+            batch = {k: v.to(model.device) for k, v in collator([longest]).items()}
+            with torch.autocast(model.device.type, dtype=dtype, enabled=model.device.type == "cuda"):
+                loss = model(**batch).loss
+            loss.backward()
+            fits = True
+        except torch.cuda.OutOfMemoryError:
+            fits = False
+        tokens = batch["input_ids"].shape[1] if batch else "?"
+        del batch, loss
+        model.zero_grad(set_to_none=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+        print(f"memory check: {size(longest)} images, {tokens} tokens:", "fits" if fits else "does not fit", flush=True)
+        if fits:
+            return data
+        kept = [d for d in data if size(d) < size(longest)]
+        print(f"leaving out {len(data) - len(kept)} traces with {size(longest)} images", flush=True)
+        data = kept
+    raise RuntimeError("Not even the shortest trace fits in GPU memory")
+
+
 def sft(model, tok, train):
     """SFT on the traces. Saves a checkpoint every SFT_SAVE_STEPS steps; if the session dies, call it
     again on a freshly loaded model and it continues from the last checkpoint."""
@@ -85,16 +117,18 @@ def sft(model, tok, train):
     if resume:
         print("continuing SFT from the last checkpoint in", ckpt_dir, flush=True)
     data = [{"messages": sft_messages(r)} for r in train]
+    collator = UnslothVisionDataCollator(
+        model, tok,
+        resize="max",                      # keep our sizes; the default shrinks images to 512 px
+        train_on_responses_only=True,      # learn the zoom and answer turns, not the prompts
+        instruction_part=K.INSTRUCTION_PART,
+        response_part=K.RESPONSE_PART,
+    )
+    data = fit_memory(model, collator, data)
     trainer = SFTTrainer(
         model=model,
         tokenizer=tok,
-        data_collator=UnslothVisionDataCollator(
-            model, tok,
-            resize="max",                      # keep our sizes; the default shrinks images to 512 px
-            train_on_responses_only=True,      # learn the zoom and answer turns, not the prompts
-            instruction_part=K.INSTRUCTION_PART,
-            response_part=K.RESPONSE_PART,
-        ),
+        data_collator=collator,
         train_dataset=data,
         args=SFTConfig(
             per_device_train_batch_size=1,
@@ -132,7 +166,7 @@ def sft(model, tok, train):
 def reward(replies, gold):
     """Paper rewards: r = r_correct (1.0) + r_format (0.5). No zoom reward, as in the paper.
     The format covers the whole episode: every turn has to follow it, not only the last one."""
-    correct = K.parse_answer(replies[-1]) == gold
+    correct = K.same_answer(K.parse_answer(replies[-1]), gold)
     return C.R_CORRECT * correct + C.R_FORMAT * K.format_ok(replies), correct
 
 
@@ -165,6 +199,7 @@ def check_zooms(model, tok, train, n=8):
 
 def rl(model, tok, train):
     """GRPO over multi-turn zoom rollouts: zoom, get the crop back, continue, then answer."""
+    train = [r for r in train if not r.get("easy")]     # paper B.2: no questions the base model always solves
     check_zooms(model, tok, train)
     rng = random.Random(C.SEED)
     params = [p for p in model.parameters() if p.requires_grad]

@@ -29,7 +29,7 @@ def load_full(rel_path):
 
 
 def model_img(im):
-    return K.thumb(im, C.MODEL_SIDE)
+    return K.student_view(im)
 
 
 def load_model(adapter=None, trainable=False):
@@ -91,17 +91,19 @@ def episode(model, tok, rec, sample=False):
 
 def evaluate(name, model, tok, val):
     FastVisionModel.for_inference(model)
-    right, hits, counts, fmt = {}, {}, [], []
+    right, hits, last, counts, fmt = {}, {}, [], [], []
     for rec in val:
         turns, reply, zooms_abs = episode(model, tok, rec, sample=False)
         fmt.append(K.format_ok([x["reply"] for x in turns]))
         t = rec["tier"]
-        right.setdefault(t, []).append(K.parse_answer(reply) == rec["answer"])
+        right.setdefault(t, []).append(K.same_answer(K.parse_answer(reply), rec["answer"]))
         hits.setdefault(t, []).append(K.hit(zooms_abs, rec["relevant"]) if rec["relevant"] else False)
+        last.append(K.hit(zooms_abs[-1:], rec["relevant"]))
         counts.append(len(zooms_abs))
     summary = {t: round(sum(v) / len(v), 3) for t, v in right.items()}
     summary["all"] = round(sum(sum(v) for v in right.values()) / len(val), 3)
     summary["zoom_hit"] = round(sum(sum(v) for v in hits.values()) / len(val), 3)
+    summary["last_zoom_hit"] = round(sum(last) / len(last), 3)   # any zoom may be a wide one; this is the close-up
     summary["mean_zooms"] = round(sum(counts) / len(counts), 2)
     summary["format_ok"] = round(sum(fmt) / len(fmt), 3)
     print(name, summary, flush=True)

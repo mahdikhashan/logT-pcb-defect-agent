@@ -5,8 +5,6 @@ Coordinates:
 - Image 0 is the full board. Each zoom creates a new image whose region is known in
   full-image coordinates, so every crop maps back to the board.
 """
-import base64
-import io
 import re
 
 from PIL import Image
@@ -15,7 +13,7 @@ import config as C
 
 ZOOM_RE = re.compile(
     r'<zoom image="(\d+)">\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*</zoom>')
-ANSWER_RE = re.compile(r"Answer:\s*\(?([A-F])\b")
+ANSWER_RE = re.compile(r"Answer:[ \t]*(.+)")
 
 
 def parse_zoom(text):
@@ -24,8 +22,30 @@ def parse_zoom(text):
 
 
 def parse_answer(text):
+    """The text after the last "Answer:", or None."""
     found = ANSWER_RE.findall(text)
-    return found[-1] if found else None
+    return found[-1].strip() if found else None
+
+
+def _words(s):
+    s = re.sub(r"[^a-z0-9.%/+-]+", " ", str(s).lower())
+    words = [w.strip(".-") for w in s.split()]
+    num = dict(zip("zero one two three four five six seven eight nine ten".split(), map(str, range(11))))
+    return [num.get(w, w) for w in words if w and w not in ("a", "an", "the", "is", "it")]
+
+
+def same_answer(pred, gold, loose=False):
+    """Does a predicted answer match? An option letter (validation questions) is compared as a letter.
+    `loose` also accepts a short reply that contains the answer, such as "on the left side"."""
+    if pred is None:
+        return False
+    if re.fullmatch(r"[A-F]", str(gold)):
+        m = re.match(r"\(?([A-F])\b", str(pred).strip())
+        return bool(m) and m.group(1) == gold
+    p, g = _words(pred), _words(gold)
+    if not g or p == g:
+        return bool(g)
+    return loose and len(p) <= len(g) + 6 and any(p[i:i + len(g)] == g for i in range(len(p)))
 
 
 def valid_box(box):
@@ -68,12 +88,9 @@ def thumb(im, side):
     return out
 
 
-def image_part(im, side=C.GROK_SIDE):
-    """OpenAI-style image part for the xAI API."""
-    buf = io.BytesIO()
-    thumb(im.convert("RGB"), side).save(buf, "JPEG", quality=92)
-    url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-    return {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+def student_view(im):
+    """An image as the student gets it: at most MODEL_SIDE on the long side, never enlarged."""
+    return thumb(im, C.MODEL_SIDE)
 
 
 def render_turn(turn):
@@ -92,7 +109,7 @@ DIRECT = "Answer with the option's letter from the given choices directly."
 INSTRUCTIONS = """You can zoom into the image before answering.
 In every turn, first describe what you see inside <reasoning></reasoning>. Then do one of these:
 - zoom in: <zoom image="ID">x0,y0,x1,y1</zoom>
-- finish: Answer: X (X is the option letter)
+- finish: Answer: your brief answer (only the option letter when the question lists options)
 Image 0 is the full board, and each zoom adds the next image. Box values go from 0 to 1 inside the image you name."""
 
 # Generation starts every assistant turn with this, so every trained turn must start with it too.

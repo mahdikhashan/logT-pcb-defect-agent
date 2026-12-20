@@ -1,17 +1,18 @@
-PY ?= python3
+PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 GPU_HOST ?= user@a10-host
 GPU_DIR ?= ~/pcb_vlm
 HF_DATASET ?= nanoman1/pcb-logt-large-data
 HF_TINY ?= nanoman1/pcb-logt-tiny-data   # 100 train traces, 33 validation questions
 RUN_GGUF ?= runs/gguf
 
-.PHONY: help setup test build-data-dryrun build-data push-data pull-data pull-tiny train-tiny \
+.PHONY: help setup test data check-api report push-data pull-data pull-tiny train-tiny \
         sync-gpu train-gpu eval-gpu fetch-gguf serve infer app check clean
 
 help:
 	@echo "Data (Mac)"
-	@echo "  make build-data-dryrun   question mix only, no API calls"
-	@echo "  make build-data          build traces with Grok (needs XAI_API_KEY)"
+	@echo "  make check-api           test image calls and box coordinates first (3 calls)"
+	@echo "  make data                build the 100 tiny-dataset traces (needs .TOKEN); rerun to continue"
+	@echo "  make report              counts for the traces built so far"
 	@echo "  make push-data           upload data/ to the Hugging Face dataset $(HF_DATASET)"
 	@echo "  make pull-data           download the dataset into ./data"
 	@echo "  make pull-tiny           download the tiny dataset (100 train, 33 val) into ./data"
@@ -28,18 +29,20 @@ help:
 	@echo "  make setup test check clean"
 
 setup:
-	$(PY) -m venv .venv
+	python3 -m venv .venv
 	.venv/bin/pip install -q pillow gradio huggingface_hub
 
 test:
 	$(PY) -m unittest discover -s tests -v
 
-build-data-dryrun:
-	$(PY) build_data.py --dry-run
+data:
+	.venv/bin/python build_data.py
 
-build-data:
-	@test -n "$$XAI_API_KEY" || (echo "Set XAI_API_KEY first" && exit 1)
-	$(PY) build_data.py
+check-api:
+	.venv/bin/python build_data.py --check
+
+report:
+	.venv/bin/python build_data.py --report
 
 push-data:
 	hf repos create $(HF_DATASET) --repo-type dataset --private --exist-ok
@@ -81,7 +84,7 @@ app:
 	$(PY) app.py
 
 check:
-	$(PY) -m py_compile config.py common.py prompts.py build_data.py train.py evaluate.py inference.py app.py
+	$(PY) -m py_compile config.py common.py prompts.py nvidia.py progress.py build_data.py train.py evaluate.py inference.py app.py
 	@echo "syntax ok"
 
 clean:
